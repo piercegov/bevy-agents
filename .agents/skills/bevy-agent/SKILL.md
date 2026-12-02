@@ -80,6 +80,13 @@ another game answers on the same URL; after changing code use
 `bevy-agent run --restart ... -- cargo run`. If a later command says `could not reach`, the game
 has exited: read the output file named in the hint.
 
+That output file is kept under 32 MiB (`run --log-max 8M` or `BEVY_AGENT_LOG_MAX` to change), so
+a game that floods its log cannot fill the disk. A line repeated back to back is written once,
+followed by `--- bevy-agent: last line repeated N more times ---`. Past the limit the middle is
+dropped: the file keeps the start of the run and the newest output, with a
+`--- bevy-agent: N lines (...) dropped here ...` line between them. Read the end of the file
+(`tail`) for what happened last.
+
 **Stale builds.** If you rebuild while the game is running, every command prints
 `warning: the game binary was rebuilt after this process started ...` and `status` shows `STALE`.
 Nothing you observe then reflects your change; restart with `run --restart` first.
@@ -278,6 +285,8 @@ in the game plugin under `cfg(test)` or accept the warnings in the log.
   parsing: it is never filtered.
 - `mutate` paths follow `bevy_reflect` syntax: `translation.x`, `.0` for tuple structs, `[2]` for
   lists. The error message tells you what the reflect type actually is.
+- Negative numbers are plain values: `resource mutate CameraOrbit pitch -0.2`,
+  `mouse motion -40 0`, `mouse scroll -1`. No `--` is needed.
 - BRP serializes with reflection, so `spawn`/`insert` values must match the reflected shape
   (`Transform` needs `translation`, `rotation`, `scale`). Use `schema <Type>` to see it.
 - Event and message values use the reflected shape, like `spawn` (`schema <Type>` shows it; omit

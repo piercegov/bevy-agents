@@ -60,12 +60,33 @@ enum Cmd {
         /// File for the game's stdout and stderr (default: a per-port file in the temp dir).
         #[arg(long)]
         log: Option<PathBuf>,
+        /// Most disk the log may use, e.g. 8M, 500K, 1G [default: 32M]. Past it the
+        /// middle is cut out: the start of the run and the newest output stay, with a
+        /// line between saying how much was dropped. A line repeated back to back is
+        /// written once with a count.
+        #[arg(
+            long,
+            value_name = "SIZE",
+            env = bevy_agent_harness::log_cap::MAX_ENV,
+            default_value = "32M",
+            hide_default_value = true,
+            value_parser = bevy_agent_harness::log_cap::parse_size
+        )]
+        log_max: u64,
         /// Seconds to wait for the game to answer, including any compile time.
         #[arg(long, default_value_t = 600.0)]
         ready_timeout: f64,
         /// The command that starts the game.
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Copy stdin into a size-capped log file until stdin ends. `run` starts this
+    /// between the game and its log; it exits when the game does.
+    #[command(hide = true)]
+    LogPump {
+        file: PathBuf,
+        #[arg(long, value_parser = bevy_agent_harness::log_cap::parse_size)]
+        max: u64,
     },
     /// Stop the game answering on this URL (clean exit, then kill). Succeeds if none is running.
     Stop,
@@ -108,10 +129,15 @@ enum Cmd {
     /// Spawn an entity from a JSON object of components.
     Spawn {
         /// e.g. '{"Transform": {"translation": [0,0,0], "rotation": [0,0,0,1], "scale": [1,1,1]}}'
+        #[arg(allow_hyphen_values = true, value_parser = json_arg)]
         components: String,
     },
     /// Insert (or overwrite) components on an entity.
-    Insert { entity: String, components: String },
+    Insert {
+        entity: String,
+        #[arg(allow_hyphen_values = true, value_parser = json_arg)]
+        components: String,
+    },
     /// Remove components from an entity.
     Remove {
         entity: String,
@@ -119,11 +145,13 @@ enum Cmd {
     },
     /// Despawn an entity (and its children).
     Despawn { entities: Vec<String> },
-    /// Mutate one field of a component, e.g. `mutate 2v1 Transform translation.x 5.0`.
+    /// Mutate one field of a component, e.g. `mutate 2v1 Transform translation.x -5.0`.
     Mutate {
         entity: String,
         component: String,
         path: String,
+        /// The new value as JSON; a negative number needs no `--`.
+        #[arg(allow_hyphen_values = true, value_parser = json_arg)]
         value: String,
     },
     /// Set the parent of entities (omit --parent to detach).
@@ -193,7 +221,9 @@ enum Cmd {
     },
     /// Click at a position (logical pixels, origin top-left) or at the current cursor.
     Click {
+        #[arg(allow_hyphen_values = true)]
         x: Option<f32>,
+        #[arg(allow_hyphen_values = true)]
         y: Option<f32>,
         #[arg(long, short, default_value = "left")]
         button: MouseButtonArg,
@@ -245,7 +275,10 @@ enum Cmd {
         no_wait: bool,
     },
     /// Set the virtual clock speed multiplier.
-    Speed { factor: f64 },
+    Speed {
+        #[arg(allow_hyphen_values = true)]
+        factor: f64,
+    },
     /// Block until N more frames have rendered.
     Wait {
         #[arg(default_value_t = 1)]
@@ -254,6 +287,7 @@ enum Cmd {
     /// Call any BRP method with raw JSON params.
     Call {
         method: String,
+        #[arg(allow_hyphen_values = true, value_parser = json_arg)]
         params: Option<String>,
     },
     /// Stream component changes of an entity (Ctrl-C to stop).
@@ -364,6 +398,15 @@ enum SkillTarget {
     All,
 }
 
+/// A JSON argument that may be a negative number (`-0.2`, `-1e-3`) without `--`.
+/// Anything else starting with `-` is not JSON, so it is a mistyped flag.
+fn json_arg(s: &str) -> Result<String, String> {
+    if s.starts_with('-') && s.parse::<f64>().is_err() {
+        return Err("this looks like a flag, and the command has none by that name".into());
+    }
+    Ok(s.to_string())
+}
+
 const AGENTS_MD_MARKER: &str = "<!-- bevy-agent skill -->";
 
 const SKILL_MD: &str = include_str!("../../skill/SKILL.md");
@@ -400,11 +443,17 @@ enum ResourceCmd {
     /// Print a resource's value.
     Get { name: String },
     /// Insert / replace a resource from JSON.
-    Set { name: String, value: String },
-    /// Mutate one field of a resource.
+    Set {
+        name: String,
+        #[arg(allow_hyphen_values = true, value_parser = json_arg)]
+        value: String,
+    },
+    /// Mutate one field of a resource, e.g. `resource mutate CameraOrbit pitch -0.2`.
     Mutate {
         name: String,
         path: String,
+        /// The new value as JSON; a negative number needs no `--`.
+        #[arg(allow_hyphen_values = true, value_parser = json_arg)]
         value: String,
     },
     /// Remove a resource.
@@ -420,6 +469,7 @@ enum EventCmd {
     Trigger {
         event: String,
         /// The event's value as JSON (omit for events without fields).
+        #[arg(allow_hyphen_values = true, value_parser = json_arg)]
         value: Option<String>,
         /// Return immediately instead of waiting for the next frame.
         #[arg(long)]
@@ -456,6 +506,7 @@ enum MessageCmd {
     Write {
         message: String,
         /// The message's value as JSON (omit for messages without fields).
+        #[arg(allow_hyphen_values = true, value_parser = json_arg)]
         value: Option<String>,
         /// Return immediately instead of waiting until systems have read it.
         #[arg(long)]
@@ -482,13 +533,20 @@ enum ScheduleCmd {
 enum MouseCmd {
     /// Move the cursor to a position: at once, or gliding there with --frames.
     Move {
+        #[arg(allow_hyphen_values = true)]
         x: f32,
+        #[arg(allow_hyphen_values = true)]
         y: f32,
         /// Glide from the current position over this many frames instead of jumping.
         #[arg(long)]
         frames: Option<u32>,
         /// With --frames: curve through this point on the way, as X,Y (repeatable).
-        #[arg(long, value_name = "X,Y", requires = "frames")]
+        #[arg(
+            long,
+            value_name = "X,Y",
+            requires = "frames",
+            allow_hyphen_values = true
+        )]
         via: Vec<String>,
         /// With --frames: move at constant speed instead of easing in and out.
         #[arg(long, requires = "frames")]
@@ -499,9 +557,13 @@ enum MouseCmd {
     /// relative motion. While the game is paused it is stepped for exactly the
     /// frames the drag takes, so a recording shows it.
     Drag {
+        #[arg(allow_hyphen_values = true)]
         x1: f32,
+        #[arg(allow_hyphen_values = true)]
         y1: f32,
+        #[arg(allow_hyphen_values = true)]
         x2: f32,
+        #[arg(allow_hyphen_values = true)]
         y2: f32,
         /// Frames the movement takes (60 is one second).
         #[arg(long, default_value_t = 30)]
@@ -509,14 +571,19 @@ enum MouseCmd {
         #[arg(long, short, default_value = "left")]
         button: MouseButtonArg,
         /// Curve through this point on the way, as X,Y (repeatable).
-        #[arg(long, value_name = "X,Y")]
+        #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
         via: Vec<String>,
         /// Move at constant speed instead of easing in and out.
         #[arg(long)]
         linear: bool,
     },
     /// Relative motion (for look controls).
-    Motion { dx: f32, dy: f32 },
+    Motion {
+        #[arg(allow_hyphen_values = true)]
+        dx: f32,
+        #[arg(allow_hyphen_values = true)]
+        dy: f32,
+    },
     /// Press a button.
     Down {
         #[arg(default_value = "left")]
@@ -529,8 +596,9 @@ enum MouseCmd {
     },
     /// Scroll the wheel.
     Scroll {
+        #[arg(allow_hyphen_values = true)]
         y: f32,
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         x: f32,
         #[arg(long)]
         pixels: bool,
@@ -592,7 +660,14 @@ fn default_log_path(url: &str) -> PathBuf {
 }
 
 fn log_tail(path: &std::path::Path, lines: usize) -> String {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    use std::io::{Read, Seek, SeekFrom};
+    // Only the end is read: the log can be tens of MB, and need not be UTF-8.
+    let mut bytes = Vec::new();
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let _ = file.seek(SeekFrom::End(-(64 * 1024)));
+        let _ = file.read_to_end(&mut bytes);
+    }
+    let text = String::from_utf8_lossy(&bytes);
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }
@@ -689,8 +764,53 @@ struct RunArgs {
     size: Option<String>,
     restart: bool,
     log: Option<PathBuf>,
+    log_max: u64,
     ready_timeout: f64,
     command: Vec<String>,
+}
+
+/// Where the game's stdout and stderr go, and the process writing them to the log.
+struct LogSink {
+    stdout: std::process::Stdio,
+    stderr: std::process::Stdio,
+    pump: Option<std::process::Child>,
+}
+
+/// Start the process that writes the game's output to `log`, capped at `max` bytes
+/// (see `bevy_agent_harness::log_cap`), and return the pipe to it for the game.
+/// It is not tied to this command: it ends when the last process holding the pipe does.
+#[cfg(unix)]
+fn log_sink(log: &std::path::Path, max: u64) -> Result<LogSink> {
+    // Fail here, with the reason, if the file cannot be written.
+    std::fs::File::create(log).with_context(|| format!("creating {}", log.display()))?;
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.arg("log-pump")
+        .arg(log)
+        .args(["--max", &max.to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // Its own group, so killing the game's group leaves it to write the last output.
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut pump = cmd.spawn().context("starting the log writer")?;
+    let pipe = pump.stdin.take().context("no pipe to the log writer")?;
+    let pipe = std::os::fd::OwnedFd::from(pipe);
+    Ok(LogSink {
+        stdout: pipe.try_clone()?.into(),
+        stderr: pipe.into(),
+        pump: Some(pump),
+    })
+}
+
+/// Without the log writer (it needs Unix pipes) the game writes the file itself, uncapped.
+#[cfg(not(unix))]
+fn log_sink(log: &std::path::Path, _max: u64) -> Result<LogSink> {
+    let file = std::fs::File::create(log).with_context(|| format!("creating {}", log.display()))?;
+    Ok(LogSink {
+        stdout: file.try_clone()?.into(),
+        stderr: file.into(),
+        pump: None,
+    })
 }
 
 fn run_game(client: &BrpClient, out: &Out, args: RunArgs) -> Result<()> {
@@ -708,13 +828,16 @@ fn run_game(client: &BrpClient, out: &Out, args: RunArgs) -> Result<()> {
 
     let log = args.log.unwrap_or_else(|| default_log_path(client.url()));
     let log = std::env::current_dir()?.join(log);
-    let file =
-        std::fs::File::create(&log).with_context(|| format!("creating {}", log.display()))?;
+    let LogSink {
+        stdout,
+        stderr,
+        mut pump,
+    } = log_sink(&log, args.log_max)?;
     let mut cmd = std::process::Command::new(&args.command[0]);
     cmd.args(&args.command[1..])
         .stdin(std::process::Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file);
+        .stdout(stdout)
+        .stderr(stderr);
     if args.headless {
         cmd.env(bevy_agent_harness::harness::headless::HEADLESS_ENV, "1");
         if let Some(size) = &args.size {
@@ -729,15 +852,25 @@ fn run_game(client: &BrpClient, out: &Out, args: RunArgs) -> Result<()> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd
+    let spawned = cmd
         .spawn()
-        .with_context(|| format!("starting `{}`", args.command.join(" ")))?;
+        .with_context(|| format!("starting `{}`", args.command.join(" ")));
+    // Drop this process's ends of the pipe: the log writer must see the pipe close
+    // when the game is gone.
+    drop(cmd);
+    let mut child = spawned?;
     let leader = child.id();
 
     let mut poll = BrpClient::new(client.url());
     poll.timeout = Duration::from_secs(2);
     let deadline = std::time::Instant::now() + Duration::from_secs_f64(args.ready_timeout);
-    let fail = |why: String| -> anyhow::Error {
+    let mut fail = |why: String| -> anyhow::Error {
+        // The game is gone; give the log writer a moment to finish the file.
+        if let Some(pump) = &mut pump {
+            wait_until(Duration::from_secs(2), || {
+                !matches!(pump.try_wait(), Ok(None))
+            });
+        }
         anyhow!(
             "{why}\n--- last output ({}) ---\n{}",
             log.display(),
@@ -789,7 +922,11 @@ fn run_game(client: &BrpClient, out: &Out, args: RunArgs) -> Result<()> {
         out.value(json!({ "status": status, "log": log }));
     } else {
         println!("ready: {}", describe_process(&status));
-        println!("output: {}", log.display());
+        println!(
+            "output: {} (kept under {})",
+            log.display(),
+            bevy_agent_harness::log_cap::format_size(args.log_max)
+        );
         print_status(&status);
     }
     Ok(())
@@ -1041,6 +1178,14 @@ fn share_file(file: &std::path::Path, args: &ShareArgs) -> Result<ShareLink> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    #[cfg(unix)]
+    if let Cmd::LogPump { file, max } = &cli.cmd {
+        return Ok(bevy_agent_harness::log_cap::pump(
+            std::io::stdin(),
+            file,
+            *max,
+        )?);
+    }
     let client = BrpClient::new(cli.url.clone());
     let timeout = Duration::from_secs_f64(cli.timeout);
     let out = Out {
@@ -1065,6 +1210,7 @@ fn run(cli: Cli) -> Result<()> {
             size,
             restart,
             log,
+            log_max,
             ready_timeout,
             command,
         } => run_game(
@@ -1075,10 +1221,12 @@ fn run(cli: Cli) -> Result<()> {
                 size,
                 restart,
                 log,
+                log_max,
                 ready_timeout,
                 command,
             },
         )?,
+        Cmd::LogPump { .. } => bail!("log-pump is only available on Unix"),
         Cmd::Stop => match stop_game(&client)? {
             Some(what) if out.json => out.value(json!({ "stopped": what })),
             Some(what) => println!("stopped {what}"),
@@ -2324,6 +2472,162 @@ fn normalize_key(k: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cmd, clap::Error> {
+        Cli::try_parse_from(std::iter::once("bevy-agent").chain(args.iter().copied()))
+            .map(|cli| cli.cmd)
+    }
+
+    /// Values an agent writes without thinking of them as flags.
+    const NEGATIVE: [&str; 4] = ["-0.2", "-3", "-1e-3", "[-90.0, 5.5, -226.0]"];
+
+    #[test]
+    fn mutate_takes_negative_values() {
+        for v in NEGATIVE {
+            match parse(&["mutate", "@Player", "Transform", "translation.x", v]) {
+                Ok(Cmd::Mutate { value, .. }) => assert_eq!(value, v),
+                other => panic!("{v}: {:?}", other.err().map(|e| e.to_string())),
+            }
+            match parse(&["resource", "mutate", "CameraOrbit", "pitch", v]) {
+                Ok(Cmd::Resource(ResourceCmd::Mutate { value, .. })) => assert_eq!(value, v),
+                other => panic!("{v}: {:?}", other.err().map(|e| e.to_string())),
+            }
+        }
+    }
+
+    #[test]
+    fn json_payloads_take_negative_values() {
+        for v in NEGATIVE {
+            let err = |r: Result<Cmd, clap::Error>| r.err().map(|e| e.to_string());
+            match parse(&["resource", "set", "Score", v]) {
+                Ok(Cmd::Resource(ResourceCmd::Set { value, .. })) => assert_eq!(value, v),
+                other => panic!("{v}: {:?}", err(other)),
+            }
+            match parse(&["insert", "2v1", v]) {
+                Ok(Cmd::Insert { components, .. }) => assert_eq!(components, v),
+                other => panic!("{v}: {:?}", err(other)),
+            }
+            match parse(&["spawn", v]) {
+                Ok(Cmd::Spawn { components }) => assert_eq!(components, v),
+                other => panic!("{v}: {:?}", err(other)),
+            }
+            match parse(&["event", "trigger", "Heal", v, "--no-wait"]) {
+                Ok(Cmd::Event(EventCmd::Trigger { value, no_wait, .. })) => {
+                    assert_eq!(value.as_deref(), Some(v));
+                    assert!(no_wait);
+                }
+                other => panic!("{v}: {:?}", err(other)),
+            }
+            match parse(&["message", "write", "Nudge", v]) {
+                Ok(Cmd::Message(MessageCmd::Write { value, no_wait, .. })) => {
+                    assert_eq!(value.as_deref(), Some(v));
+                    assert!(!no_wait);
+                }
+                other => panic!("{v}: {:?}", err(other)),
+            }
+            match parse(&["call", "my.method", v]) {
+                Ok(Cmd::Call { params, .. }) => assert_eq!(params.as_deref(), Some(v)),
+                other => panic!("{v}: {:?}", err(other)),
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_arguments_take_negative_numbers() {
+        assert!(matches!(
+            parse(&["speed", "-1e-0"]),
+            Ok(Cmd::Speed { factor }) if factor == -1.0
+        ));
+        assert!(matches!(
+            parse(&["click", "-5", "-1e1", "--button", "right"]),
+            Ok(Cmd::Click { x: Some(x), y: Some(y), .. }) if x == -5.0 && y == -10.0
+        ));
+        assert!(matches!(
+            parse(&["mouse", "motion", "-12.5", "-3e0"]),
+            Ok(Cmd::Mouse(MouseCmd::Motion { dx, dy })) if dx == -12.5 && dy == -3.0
+        ));
+        assert!(matches!(
+            parse(&["mouse", "scroll", "-2", "--x", "-1"]),
+            Ok(Cmd::Mouse(MouseCmd::Scroll { y, x, .. })) if y == -2.0 && x == -1.0
+        ));
+        match parse(&[
+            "mouse", "move", "-10", "-20", "--frames", "5", "--via", "-5,10",
+        ]) {
+            Ok(Cmd::Mouse(MouseCmd::Move { x, y, via, .. })) => {
+                assert_eq!((x, y), (-10.0, -20.0));
+                assert_eq!(via, ["-5,10"]);
+            }
+            other => panic!("{:?}", other.err().map(|e| e.to_string())),
+        }
+        match parse(&[
+            "mouse", "drag", "-1", "-2", "-3", "-4", "--via", "-5,-6", "--linear",
+        ]) {
+            Ok(Cmd::Mouse(MouseCmd::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                via,
+                linear,
+                ..
+            })) => {
+                assert_eq!((x1, y1, x2, y2), (-1.0, -2.0, -3.0, -4.0));
+                assert_eq!(via, ["-5,-6"]);
+                assert!(linear);
+            }
+            other => panic!("{:?}", other.err().map(|e| e.to_string())),
+        }
+    }
+
+    #[test]
+    fn a_mistyped_flag_is_still_an_error() {
+        assert!(parse(&["mutate", "@Player", "Transform", "translation.x", "--jsno"]).is_err());
+        assert!(parse(&["resource", "mutate", "CameraOrbit", "pitch", "-x"]).is_err());
+        assert!(parse(&["event", "trigger", "Heal", "--no-wiat"]).is_err());
+        assert!(parse(&["message", "write", "Nudge", "-1", "--no-wiat"]).is_err());
+        assert!(parse(&["mouse", "scroll", "-2", "--pixles"]).is_err());
+        assert!(parse(&["mouse", "motion", "-12", "--no-wait"]).is_err());
+        assert!(parse(&["click", "-5", "-x"]).is_err());
+        // A real flag in the place of an optional value is still the flag.
+        assert!(matches!(
+            parse(&["event", "trigger", "Heal", "--no-wait"]),
+            Ok(Cmd::Event(EventCmd::Trigger {
+                value: None,
+                no_wait: true,
+                ..
+            }))
+        ));
+        // Global flags still parse after a negative value.
+        let cli = Cli::try_parse_from([
+            "bevy-agent",
+            "resource",
+            "mutate",
+            "CameraOrbit",
+            "pitch",
+            "-0.2",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+    }
+
+    #[test]
+    fn run_log_limit_has_a_default_and_parses_sizes() {
+        let max = |args: &[&str]| match parse(args) {
+            Ok(Cmd::Run { log_max, .. }) => Ok(log_max),
+            Ok(_) => unreachable!(),
+            Err(e) => Err(e.to_string()),
+        };
+        // The environment variable would override the default under test.
+        if std::env::var_os(bevy_agent_harness::log_cap::MAX_ENV).is_none() {
+            assert_eq!(
+                max(&["run", "--", "cargo", "run"]),
+                Ok(bevy_agent_harness::log_cap::DEFAULT_MAX)
+            );
+        }
+        assert_eq!(max(&["run", "--log-max", "8M", "--", "game"]), Ok(8 << 20));
+        assert!(max(&["run", "--log-max", "12", "--", "game"]).is_err());
+    }
 
     #[test]
     fn compact_json_keeps_flat_arrays_on_one_line_and_stays_valid() {

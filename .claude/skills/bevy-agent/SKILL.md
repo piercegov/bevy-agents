@@ -80,6 +80,13 @@ another game answers on the same URL; after changing code use
 `bevy-agent run --restart ... -- cargo run`. If a later command says `could not reach`, the game
 has exited: read the output file named in the hint.
 
+That output file is kept under 32 MiB (`run --log-max 8M` or `BEVY_AGENT_LOG_MAX` to change), so
+a game that floods its log cannot fill the disk. A line repeated back to back is written once,
+followed by `--- bevy-agent: last line repeated N more times ---`. Past the limit the middle is
+dropped: the file keeps the start of the run and the newest output, with a
+`--- bevy-agent: N lines (...) dropped here ...` line between them. Read the end of the file
+(`tail`) for what happened last.
+
 **Stale builds.** If you rebuild while the game is running, every command prints
 `warning: the game binary was rebuilt after this process started ...` and `status` shows `STALE`.
 Nothing you observe then reflects your change; restart with `run --restart` first.
@@ -246,8 +253,8 @@ fn jump_leaves_the_ground() {
   populating assets. Add other asset types only as required; a renderer is unnecessary.
 - Visuals: `TestApp::with_rendering(640, 360)` then `screenshot()` or `assert_golden("name")`;
   `start_recording("clip.mp4")` ... `stop_recording()` saves a video of the frames in between.
-  UI is drawn and `click` reaches picking observers there; `Interaction` does not react (same
-  limit as headless runs). Golden PNGs live in `tests/golden/`; the first run creates them, `UPDATE_GOLDEN=1` rewrites
+  UI is drawn and `click` reaches picking observers there, and `Hovered`/`Pressed` update; the
+  deprecated `Interaction` does not react (same limit as headless runs). Golden PNGs live in `tests/golden/`; the first run creates them, `UPDATE_GOLDEN=1` rewrites
   them, and a failure writes `tests/golden/__failures__/<name>.actual.png` and `.diff.png` for
   you to look at. Rendering tests need a GPU (or lavapipe/SwiftShader).
 - Components used in `TestApp` do **not** need `Reflect`; only the BRP path does.
@@ -260,11 +267,12 @@ in the game plugin under `cfg(test)` or accept the warnings in the log.
 - `bevy-agent` needs the game running; "could not reach" means it is not, or the port differs.
   Only one game can bind a port; use `AgentHarnessPlugin::default().with_port(...)` and `--url`
   to run several (`run` and `stop` act on the game at `--url`).
-- Headless limits: bevy_ui `Interaction` never reacts to the cursor in a headless run (Bevy only
-  feeds it from window cameras), and `click` prints a note when the game uses it. Picking
-  (`Pointer<Click>` observers), `ButtonInput`, `Window::cursor_position()` and UI rendering all
-  work. Headless runs at a steady 60 updates per second and needs a GPU or software Vulkan.
-  To check `Interaction`-driven buttons, use a windowed `run`.
+- Headless limits: the deprecated bevy_ui `Interaction` never reacts to the cursor in a headless
+  run (Bevy only feeds it from window cameras), and `click` prints a note when the game uses it.
+  Picking (`PointerClick` observers), `Hovered`/`Pressed` (its 0.20 replacements),
+  `ButtonInput`, `Window::cursor_position()` and UI rendering all work. Headless runs at a steady
+  60 updates per second and needs a GPU or software Vulkan. To check `Interaction`-driven
+  buttons, use a windowed `run`.
 - `screenshot -o` and `record start -o` paths are resolved by the CLI to absolute paths, but the
   *game process* writes the file, so it must be able to reach that path.
 - `pause` freezes `Time<Virtual>`; systems still run every frame, so anything not driven by
@@ -277,6 +285,8 @@ in the game plugin under `cfg(test)` or accept the warnings in the log.
   parsing: it is never filtered.
 - `mutate` paths follow `bevy_reflect` syntax: `translation.x`, `.0` for tuple structs, `[2]` for
   lists. The error message tells you what the reflect type actually is.
+- Negative numbers are plain values: `resource mutate CameraOrbit pitch -0.2`,
+  `mouse motion -40 0`, `mouse scroll -1`. No `--` is needed.
 - BRP serializes with reflection, so `spawn`/`insert` values must match the reflected shape
   (`Transform` needs `translation`, `rotation`, `scale`). Use `schema <Type>` to see it.
 - Event and message values use the reflected shape, like `spawn` (`schema <Type>` shows it; omit

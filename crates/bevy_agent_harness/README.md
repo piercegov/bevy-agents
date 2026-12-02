@@ -79,7 +79,7 @@ bevy-agent share demo.mp4               serve a video or screenshot on localhost
 bevy-agent logs --level warn --follow   captured log output (needs the LogPlugin line above)
 bevy-agent pause / resume / step 10     freeze Time<Virtual>; step advances 10 frames at fixed dt
 bevy-agent wait 30                      block until 30 more frames have run
-bevy-agent mutate @Player Transform translation.x 100
+bevy-agent mutate @Player Transform translation.x -100     negative numbers need no `--`
 bevy-agent spawn '{"Coin": {}, "Transform": {...}, "Name": "Extra"}'
 bevy-agent insert|remove|despawn|reparent
 bevy-agent resource get Score / set / mutate / ls
@@ -99,7 +99,12 @@ strip module paths from type names, `--timeout`. Entities can be written as the 
 `index v generation` (what Bevy prints), or as `@Name`.
 
 `run` fails with the tail of the game's output if the command exits or the game never answers,
-and refuses to start while another game is answering on the same URL. Every command warns when
+and refuses to start while another game is answering on the same URL. The game's stdout and
+stderr go to `bevy-agent-<port>.log` in the temp dir (`--log` to change), which is kept under
+32 MiB (`run --log-max 8M` or `BEVY_AGENT_LOG_MAX` to change): a line repeated back to back is
+written once with a count, and past the limit the middle of the log is dropped, so the file
+always holds the start of the run and the newest output, with a line between them saying how much
+is missing. Every command warns when
 the game binary on disk is newer than the running process, so a forgotten restart cannot pass
 for a verified change. `logs` fails with instructions (instead of printing nothing) when the
 game did not install `log_layer`.

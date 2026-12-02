@@ -127,7 +127,10 @@ fn entity_tree_lists_names_parents_and_components() {
     app.add_plugins(game);
     app.advance(1);
     let player = app.find_by_name("Player").unwrap();
-    let child = app.world_mut().spawn((Name::new("Sword"), ChildOf(player))).id();
+    let child = app
+        .world_mut()
+        .spawn((Name::new("Sword"), ChildOf(player)))
+        .id();
     let rows = app
         .world_mut()
         .run_system_cached_with(bevy_agent_harness::harness::entity_tree, None)

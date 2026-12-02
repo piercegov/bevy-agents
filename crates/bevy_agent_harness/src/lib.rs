@@ -49,6 +49,8 @@ pub mod testing;
 pub mod client;
 
 #[cfg(feature = "cli")]
+pub mod log_cap;
+#[cfg(feature = "cli")]
 pub mod share;
 
 pub use harness::AgentHarnessPlugin;
