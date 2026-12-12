@@ -1,5 +1,6 @@
 //! The game-side plugin. See [`AgentHarnessPlugin`].
 
+pub mod batch;
 pub mod headless;
 pub mod input;
 pub mod logs;
@@ -7,6 +8,7 @@ mod observe;
 mod overlay;
 pub mod record;
 pub mod screenshot;
+pub mod session;
 pub mod step;
 
 use std::net::IpAddr;
@@ -26,6 +28,7 @@ use serde_json::{Value, json};
 /// | method | params | result |
 /// |---|---|---|
 /// | `harness.status` | – | frame, time, pause state, entity count, windows, cameras, process, headless, log_capture, recording |
+/// | `harness.batch` | `{ "edits": [{ "method", "params" }, ...] }` | `{ "applied", "frame" }` |
 /// | `harness.entity_tree` | `{ "components"?: true }` | `[{ "entity", "name", "parent", "components"? }, ...]` |
 /// | `harness.exit` | – | null; the app exits after the current frame |
 /// | `harness.input` | `{ "actions": [Action, ...] }` | `{ "queued": n }` |
@@ -86,6 +89,11 @@ impl AgentHarnessPlugin {
 
 impl Plugin for AgentHarnessPlugin {
     fn build(&self, app: &mut App) {
+        let session = session::configured().filter(|_| self.http);
+        let (address, port) = match session {
+            Some((port, _)) => (DEFAULT_ADDR, port),
+            None => (self.address, self.port),
+        };
         if app.is_plugin_added::<RemotePlugin>() {
             warn!(
                 "AgentHarnessPlugin: RemotePlugin was already added; harness.* methods will not be \
@@ -97,6 +105,7 @@ impl Plugin for AgentHarnessPlugin {
                 .with_method_main("harness.events", observe::events)
                 .with_method_main("harness.types", observe::types)
                 .with_method_main("harness.status", status)
+                .with_method_main("harness.batch", batch::apply)
                 .with_method_main("harness.entity_tree", entity_tree)
                 .with_method_main("harness.exit", exit)
                 .with_method_main("harness.input", input::inject_batch)
@@ -124,9 +133,12 @@ impl Plugin for AgentHarnessPlugin {
             if self.http {
                 app.add_plugins(
                     RemoteHttpPlugin::default()
-                        .with_address(self.address)
-                        .with_port(self.port),
+                        .with_address(address)
+                        .with_port(port),
                 );
+                if let Some((_, id)) = session {
+                    session::install(app, id);
+                }
             }
         }
 
@@ -146,8 +158,8 @@ impl Plugin for AgentHarnessPlugin {
 
         info!(
             "bevy_agent_harness: BRP listening on http://{}:{}{}",
-            self.address,
-            self.port,
+            address,
+            port,
             if headless { " (headless)" } else { "" }
         );
         if !logs::capture_installed() {

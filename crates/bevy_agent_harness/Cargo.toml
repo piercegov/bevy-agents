@@ -34,6 +34,7 @@ tracing-log = "0.2"
 tracing-subscriber = { version = "0.3", features = ["registry"] }
 clap = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
+shlex = { version = "2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
@@ -50,7 +51,7 @@ default = ["cli"]
 # Blocking HTTP client for talking to a running game over BRP.
 client = ["dep:ureq"]
 # The `bevy-agent` command line tool (implies `client`).
-cli = ["client", "dep:clap", "dep:libc"]
+cli = ["client", "dep:clap", "dep:libc", "dep:shlex"]
 
 [[bin]]
 name = "bevy-agent"

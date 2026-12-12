@@ -12,6 +12,7 @@ the raw protocol does not.
 |---|---|---|
 | `harness.status` | none | `{ frame, fps, elapsed, real_elapsed, delta, paused, speed, stepping, entities, windows: [{entity, primary, width, height, physical_width, physical_height, scale_factor, cursor, focused}], cameras: [{entity, name, active, order, target, size}], process: {pid, exe, uptime, stale}, headless, log_capture }`. `stale` is true when the executable on disk is newer than the running process |
 | `harness.entity_tree` | `{ components?: true }` | `[{ entity, name, parent, components? }]` for every entity in one frame (`ls` uses it; a batch of `world.list_components` costs a frame per entity) |
+| `harness.batch` | `{ edits: [{ method, params }, ...] }` | `{ frame, applied }` for one frame of ordered edits. On error, `error.data` has zero-based `index` and `applied` |
 | `harness.exit` | none | `null`; the app exits cleanly after the current frame |
 | `harness.input.key` | `{ key?: KeyCode, keys?: [KeyCode], state?: "tap"\|"press"\|"release", hold_frames?: 1, delay?: 0 }` | `{ queued, horizon_frames }` |
 | `harness.input.mouse` | `{ button?: "Left", state?: "tap"\|"press"\|"release", position?: [x, y], hold_frames?, delay? }` | `{ queued, horizon_frames }` |
@@ -33,6 +34,13 @@ the raw protocol does not.
 | `harness.record.start` | `{ path: string, fps?: 60, max_seconds?: 120, cursor?: false, camera?: entity, window?: entity }` | `{ path, fps, frames, seconds }` |
 | `harness.record.stop` | – | progress of the recording it stopped, or null |
 | `harness.record.result+watch` | – | `{ path, width, height, fps, frames, seconds, bytes }` once the file is finished |
+
+`harness.batch` accepts `world.mutate_components`, `world.insert_components`,
+`world.mutate_resources` and `world.insert_resources` with the usual fully qualified
+BRP params. It runs in one exclusive world access. An ordinary JSON-RPC batch can span
+multiple frames. A failed edit stops the group and earlier edits remain applied.
+The CLI groups adjacent edits and numbers scenario steps starting at **1**.
+`wait --until` uses `world.list_resources` and samples `world.get_resources` in the CLI.
 
 Timing notes:
 
@@ -70,5 +78,11 @@ Events, messages and schedules:
 Environment read by the game: `BEVY_AGENT_HEADLESS=1` (with `agent_plugins(...)`) runs without a
 window; `BEVY_AGENT_SIZE=1280x720` sets the headless window and render size. `bevy-agent run
 --headless --size` sets both.
+
+`run --isolated` passes `BEVY_AGENT_SESSION=<port>:<launch UUID>` to the game.
+The built-in transport binds loopback and assigns a separate ephemeral render port.
+Discovered requests use `session.<launch UUID>.<method>` aliases so a different game on
+the same port will reject them. Ordinary method names remain available for explicit
+clients. This prevents accidental misrouting and provides no access control.
 
 `bevy-agent methods` lists what the running game actually exposes.

@@ -1,0 +1,15 @@
+[
+  "wait --until Loading.done=true --timeout 15",
+  "pause",
+  "resource mutate Score .0 0",
+  "mutate @Camera Transform translation.x -10",
+  "mutate @Player Transform translation.x -60",
+  "mutate @Player Transform translation.y 0",
+  "step 1",
+  "screenshot -o before.png",
+  "key --down d",
+  "step 36",
+  "key --up d",
+  "screenshot -o after.png",
+  "resume"
+]

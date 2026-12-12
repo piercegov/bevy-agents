@@ -1,6 +1,13 @@
 //! `bevy-agent` – command line access to a running Bevy game via the Bevy
 //! Remote Protocol and the `harness.*` methods of `bevy_agent_harness`.
 
+#[path = "workflow/condition.rs"]
+mod condition;
+#[path = "workflow/scenario.rs"]
+mod scenario;
+#[path = "workflow/session.rs"]
+mod session;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -24,9 +31,9 @@ use serde_json::{Map, Value, json};
         (4294967298) or as index v generation (2v1)."
 )]
 struct Cli {
-    /// BRP endpoint. Also read from BEVY_AGENT_URL.
-    #[arg(long, global = true, env = "BEVY_AGENT_URL", default_value = DEFAULT_URL)]
-    url: String,
+    /// Override checkout discovery (default http://127.0.0.1:15702).
+    #[arg(long, global = true, env = "BEVY_AGENT_URL")]
+    url: Option<String>,
     /// Emit machine-readable JSON instead of human-friendly text.
     #[arg(long, global = true)]
     json: bool,
@@ -47,6 +54,9 @@ enum Cmd {
     /// if the command exits or does not come up in time, and refuses to start
     /// while another game is answering on the same URL.
     Run {
+        /// Pick a loopback port and remember this launch for the current checkout.
+        #[arg(long)]
+        isolated: bool,
         /// Run without a window: no real input reaches the game and the render size is
         /// fixed. The game must wrap its plugins in `bevy_agent_harness::agent_plugins`.
         #[arg(long)]
@@ -88,7 +98,8 @@ enum Cmd {
         #[arg(long, value_parser = bevy_agent_harness::log_cap::parse_size)]
         max: u64,
     },
-    /// Stop the game answering on this URL (clean exit, then kill). Succeeds if none is running.
+    /// Stop the selected game. Isolated sessions only use their own exit method.
+    /// Succeeds if none is running.
     Stop,
     /// Frame, time, pause state, entity count, windows, cameras and the game process.
     Status,
@@ -171,18 +182,6 @@ enum Cmd {
         #[arg(long = "crate", short = 'c')]
         crates: Vec<String>,
     },
-    /// Capture a screenshot to a PNG file.
-    Screenshot {
-        /// Output path (default screenshot.png in the current directory).
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-        /// Capture what this camera renders.
-        #[arg(long)]
-        camera: Option<String>,
-        /// Capture this window.
-        #[arg(long)]
-        window: Option<String>,
-    },
     /// Record a video of the game (needs ffmpeg on the game's machine).
     ///
     /// The video follows game time: while the game is paused nothing is added, and
@@ -202,6 +201,85 @@ enum Cmd {
         /// Serve in this process instead of in the background.
         #[arg(long)]
         foreground: bool,
+    },
+    /// Read captured game logs.
+    Logs {
+        /// Only entries with sequence number >= N.
+        #[arg(long)]
+        since: Option<u64>,
+        /// Minimum level: error, warn, info, debug, trace.
+        #[arg(long, short)]
+        level: Option<String>,
+        /// Show at most N entries (default 200).
+        #[arg(long, short = 'n')]
+        limit: Option<usize>,
+        /// Substring filter on the message.
+        #[arg(long, short)]
+        grep: Option<String>,
+        /// Prefix filter on the target / module path.
+        #[arg(long)]
+        target: Option<String>,
+        /// Keep polling and print new entries as they arrive.
+        #[arg(long, short)]
+        follow: bool,
+        /// Clear the buffer instead of reading.
+        #[arg(long)]
+        clear: bool,
+    },
+    #[command(flatten)]
+    Action(Action),
+    /// Execute quoted commands in order (or one per line / a JSON array on stdin).
+    /// Adjacent component and resource edits share a frame. Stops on first failure.
+    /// Example: bevy-agent batch 'pause' 'step 10' 'screenshot -o shot.png'
+    Batch { commands: Vec<String> },
+    /// Run a saved sequence of commands.
+    #[command(subcommand)]
+    Scenario(ScenarioCmd),
+    /// Call any BRP method with raw JSON params.
+    Call {
+        method: String,
+        #[arg(allow_hyphen_values = true, value_parser = json_arg)]
+        params: Option<String>,
+    },
+    /// Stream component changes of an entity (Ctrl-C to stop).
+    Watch {
+        entity: String,
+        components: Vec<String>,
+    },
+    /// List, trigger and observe events (types with `#[reflect(Event)]`).
+    #[command(subcommand, alias = "events")]
+    Event(EventCmd),
+    /// List and write buffered messages (types with `#[reflect(Message)]`).
+    #[command(subcommand, alias = "messages")]
+    Message(MessageCmd),
+    /// List schedules and the systems in them.
+    #[command(subcommand, alias = "schedules")]
+    Schedule(ScheduleCmd),
+    /// Print or install the bundled agent skill that teaches AI agents this workflow.
+    #[command(subcommand)]
+    Skill(SkillCmd),
+}
+
+#[derive(Subcommand)]
+enum ScenarioCmd {
+    /// Run a JSON array of command strings. Stops at the first error.
+    Run { file: PathBuf },
+}
+
+/// Operations shared by the interactive CLI and ordered scenarios.
+#[derive(Subcommand)]
+enum Action {
+    /// Capture a screenshot to a PNG file.
+    Screenshot {
+        /// Output path (default screenshot.png in the current directory).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Capture what this camera renders.
+        #[arg(long)]
+        camera: Option<String>,
+        /// Capture this window.
+        #[arg(long)]
+        window: Option<String>,
     },
     /// Tap keys in sequence, e.g. `key Space` or `key KeyW KeyA`.
     Key {
@@ -236,30 +314,6 @@ enum Cmd {
     /// Low-level mouse control.
     #[command(subcommand)]
     Mouse(MouseCmd),
-    /// Read captured game logs.
-    Logs {
-        /// Only entries with sequence number >= N.
-        #[arg(long)]
-        since: Option<u64>,
-        /// Minimum level: error, warn, info, debug, trace.
-        #[arg(long, short)]
-        level: Option<String>,
-        /// Show at most N entries (default 200).
-        #[arg(long, short = 'n')]
-        limit: Option<usize>,
-        /// Substring filter on the message.
-        #[arg(long, short)]
-        grep: Option<String>,
-        /// Prefix filter on the target / module path.
-        #[arg(long)]
-        target: Option<String>,
-        /// Keep polling and print new entries as they arrive.
-        #[arg(long, short)]
-        follow: bool,
-        /// Clear the buffer instead of reading.
-        #[arg(long)]
-        clear: bool,
-    },
     /// Pause the virtual clock (systems keep running, Time stands still).
     Pause,
     /// Resume the virtual clock.
@@ -279,34 +333,14 @@ enum Cmd {
         #[arg(allow_hyphen_values = true)]
         factor: f64,
     },
-    /// Block until N more frames have rendered.
+    /// Wait for frames (default 1) or a resource condition like Loading.done=true.
     Wait {
-        #[arg(default_value_t = 1)]
-        frames: u32,
+        #[arg(conflicts_with = "until")]
+        frames: Option<u32>,
+        /// Compare a field with JSON using =, !=, <, <=, > or >=.
+        #[arg(long, value_name = "CONDITION")]
+        until: Option<String>,
     },
-    /// Call any BRP method with raw JSON params.
-    Call {
-        method: String,
-        #[arg(allow_hyphen_values = true, value_parser = json_arg)]
-        params: Option<String>,
-    },
-    /// Stream component changes of an entity (Ctrl-C to stop).
-    Watch {
-        entity: String,
-        components: Vec<String>,
-    },
-    /// List, trigger and observe events (types with `#[reflect(Event)]`).
-    #[command(subcommand, alias = "events")]
-    Event(EventCmd),
-    /// List and write buffered messages (types with `#[reflect(Message)]`).
-    #[command(subcommand, alias = "messages")]
-    Message(MessageCmd),
-    /// List schedules and the systems in them.
-    #[command(subcommand, alias = "schedules")]
-    Schedule(ScheduleCmd),
-    /// Print or install the bundled agent skill that teaches AI agents this workflow.
-    #[command(subcommand)]
-    Skill(SkillCmd),
 }
 
 #[derive(Subcommand)]
@@ -634,15 +668,31 @@ fn main() {
     }
     let cli = Cli::parse();
     let url = cli.url.clone();
+    let workflow_json = cli.json
+        && matches!(
+            cli.cmd,
+            Cmd::Action(Action::Wait { until: Some(_), .. }) | Cmd::Batch { .. } | Cmd::Scenario(_)
+        );
     if let Err(e) = run(cli) {
         let text = format!("{e:#}");
+        if workflow_json {
+            println!("{}", scenario::failure(&e));
+        }
         eprintln!("error: {text}");
-        let log = default_log_path(&url);
-        if text.contains("could not reach") && log.exists() {
-            eprintln!(
-                "hint: if the game crashed, the output of the last `bevy-agent run` is in {}",
-                log.display()
-            );
+        if text.contains("could not reach") {
+            let log = if let Some(url) = url {
+                default_log_path(&url)
+            } else if let Ok(Some(session)) = session::Slot::here().and_then(|slot| slot.read()) {
+                session.log
+            } else {
+                default_log_path(DEFAULT_URL)
+            };
+            if log.exists() {
+                eprintln!(
+                    "hint: if the game crashed, the output of the last `bevy-agent run` is in {}",
+                    log.display()
+                );
+            }
         }
         std::process::exit(1);
     }
@@ -813,8 +863,51 @@ fn log_sink(log: &std::path::Path, _max: u64) -> Result<LogSink> {
     })
 }
 
-fn run_game(client: &BrpClient, out: &Out, args: RunArgs) -> Result<()> {
-    if let Ok(status) = client.status() {
+fn launch(url: Option<&str>, isolated: bool, out: &Out, mut args: RunArgs) -> Result<()> {
+    Duration::try_from_secs_f64(args.ready_timeout).context("invalid --ready-timeout")?;
+    if let Some(url) = url {
+        if isolated {
+            bail!("--isolated chooses its own URL; remove --url and unset BEVY_AGENT_URL");
+        }
+        return run_game(&BrpClient::new(url), out, args, None);
+    }
+    let slot = session::Slot::here()?;
+    if !isolated && !slot.exists()? {
+        return run_game(&BrpClient::new(DEFAULT_URL), out, args, None);
+    }
+    let _guard = slot.lock()?;
+    let previous = slot.read()?;
+    if let Some(session) = &previous
+        && let Some(status) = session.live(&session.client())?
+    {
+        if !args.restart {
+            bail!(
+                "an isolated game is running in this checkout ({}); use `run --restart` or `stop`",
+                describe_process(&status)
+            );
+        }
+        session::stop(session, &status)?;
+    }
+    if isolated || args.restart {
+        let (session, _reservation) = slot.begin(args.log.take())?;
+        args.log = Some(session.log.clone());
+        run_game(&session.client(), out, args, Some(&session))
+    } else {
+        // A successful ordinary launch explicitly returns to default routing.
+        run_game(&BrpClient::new(DEFAULT_URL), out, args, None)?;
+        slot.clear()
+    }
+}
+
+fn run_game(
+    client: &BrpClient,
+    out: &Out,
+    args: RunArgs,
+    session: Option<&session::Session>,
+) -> Result<()> {
+    if session.is_none()
+        && let Ok(status) = client.status()
+    {
         if !args.restart {
             bail!(
                 "a game is already answering at {} ({}). Stop it with `bevy-agent stop`, or pass \
@@ -838,6 +931,12 @@ fn run_game(client: &BrpClient, out: &Out, args: RunArgs) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(stdout)
         .stderr(stderr);
+    let session_env = bevy_agent_harness::harness::session::SESSION_ENV;
+    if let Some(session) = session {
+        cmd.env(session_env, session.spec());
+    } else {
+        cmd.env_remove(session_env);
+    }
     if args.headless {
         cmd.env(bevy_agent_harness::harness::headless::HEADLESS_ENV, "1");
         if let Some(size) = &args.size {
@@ -861,9 +960,8 @@ fn run_game(client: &BrpClient, out: &Out, args: RunArgs) -> Result<()> {
     let mut child = spawned?;
     let leader = child.id();
 
-    let mut poll = BrpClient::new(client.url());
-    poll.timeout = Duration::from_secs(2);
-    let deadline = std::time::Instant::now() + Duration::from_secs_f64(args.ready_timeout);
+    let poll = client.with_timeout(Duration::from_secs(2));
+    let started = std::time::Instant::now();
     let mut fail = |why: String| -> anyhow::Error {
         // The game is gone; give the log writer a moment to finish the file.
         if let Some(pump) = &mut pump {
@@ -897,12 +995,12 @@ fn run_game(client: &BrpClient, out: &Out, args: RunArgs) -> Result<()> {
                 client.url()
             )));
         }
-        if std::time::Instant::now() >= deadline {
+        if started.elapsed().as_secs_f64() >= args.ready_timeout {
             force_kill(leader, true);
             let _ = child.kill();
             return Err(fail(format!(
                 "the game did not answer at {} within {}s; it was killed. Does it add \
-                 AgentHarnessPlugin on this port?",
+                 AgentHarnessPlugin on this port? For --isolated, rebuild with the updated harness.",
                 client.url(),
                 args.ready_timeout
             )));
@@ -911,7 +1009,11 @@ fn run_game(client: &BrpClient, out: &Out, args: RunArgs) -> Result<()> {
     };
 
     if args.headless && status["headless"] != true {
-        stop_game(client)?;
+        if session.is_some() {
+            let _ = client.call("harness.exit", None);
+        } else {
+            stop_game(client)?;
+        }
         force_kill(leader, true);
         bail!(
             "the game started in a normal window although --headless was requested, so it was \
@@ -919,9 +1021,12 @@ fn run_game(client: &BrpClient, out: &Out, args: RunArgs) -> Result<()> {
         );
     }
     if out.json {
-        out.value(json!({ "status": status, "log": log }));
+        out.value(json!({ "status": status, "log": log, "url": client.url() }));
     } else {
         println!("ready: {}", describe_process(&status));
+        if session.is_some() {
+            println!("isolated: {}", client.url());
+        }
         println!(
             "output: {} (kept under {})",
             log.display(),
@@ -934,12 +1039,21 @@ fn run_game(client: &BrpClient, out: &Out, args: RunArgs) -> Result<()> {
 
 /// Parse `4294967298`, `2v1`, or `@Name` (exact `Name` component match).
 fn entity_bits(client: &BrpClient, s: &str) -> Result<u64> {
+    resolve_entity(client, s, &mut None)
+}
+
+/// A group of edits resolves all names from the same snapshot, even when
+/// several fields reference the same player or camera.
+fn resolve_entity(client: &BrpClient, s: &str, names: &mut Option<Vec<Value>>) -> Result<u64> {
     if let Some(name) = s.strip_prefix('@') {
-        let rows = client.query(
-            json!({ "components": [bevy_agent_harness::type_paths::NAME] }),
-            json!({}),
-            false,
-        )?;
+        let rows = match names {
+            Some(rows) => rows,
+            None => names.insert(client.query(
+                json!({ "components": [bevy_agent_harness::type_paths::NAME] }),
+                json!({}),
+                false,
+            )?),
+        };
         let matches: Vec<u64> = rows
             .iter()
             .filter(|r| {
@@ -1177,6 +1291,191 @@ fn share_file(file: &std::path::Path, args: &ShareArgs) -> Result<ShareLink> {
     })
 }
 
+enum Reply {
+    Status(Value),
+    Screenshot(Value),
+    Input(Value, bool),
+    Condition(Value),
+}
+
+impl Reply {
+    fn value(self) -> Value {
+        match self {
+            Self::Status(v) | Self::Screenshot(v) | Self::Input(v, _) | Self::Condition(v) => v,
+        }
+    }
+
+    fn print(self, out: &Out) {
+        if out.json {
+            return out.value(self.value());
+        }
+        match self {
+            Self::Status(s) => print_status(&s),
+            Self::Screenshot(r) => println!(
+                "saved {} ({}x{})",
+                r["path"].as_str().unwrap_or(""),
+                r["width"],
+                r["height"]
+            ),
+            Self::Input(r, no_wait) => {
+                let horizon = r["horizon_frames"].as_u64().unwrap_or(1);
+                if no_wait {
+                    println!(
+                        "queued ({} pending, delivered over the next {} frame(s))",
+                        r["queued"], horizon
+                    );
+                } else {
+                    println!("done ({} frame(s))", horizon + 1);
+                }
+            }
+            Self::Condition(r) => println!(
+                "matched {} (observed {}, {} ms)",
+                r["condition"].as_str().unwrap(),
+                r["last"],
+                r["elapsed_ms"]
+            ),
+        }
+    }
+}
+
+impl Action {
+    fn execute(self, client: &BrpClient, timeout: Duration) -> Result<Reply> {
+        Ok(match self {
+            Action::Screenshot {
+                out: path,
+                camera,
+                window,
+            } => {
+                let path = path.unwrap_or_else(|| PathBuf::from("screenshot.png"));
+                let abs = std::env::current_dir()?.join(&path);
+                let mut params = json!({ "path": abs });
+                if let Some(c) = camera {
+                    params["camera"] = json!(entity_bits(client, &c)?);
+                }
+                if let Some(w) = window {
+                    params["window"] = json!(entity_bits(client, &w)?);
+                }
+                Reply::Screenshot(client.screenshot(params, timeout)?)
+            }
+            Action::Key {
+                keys,
+                down,
+                up,
+                hold,
+                no_wait,
+            } => {
+                if keys.is_empty() {
+                    bail!("give at least one key, e.g. Space, KeyW, ArrowLeft, Enter, Escape");
+                }
+                let keys: Vec<String> = keys.into_iter().map(normalize_key).collect();
+                let state = if down {
+                    "press"
+                } else if up {
+                    "release"
+                } else {
+                    "tap"
+                };
+                let mut params = json!({ "keys": keys, "state": state });
+                if let Some(h) = hold {
+                    params["hold_frames"] = json!(h);
+                }
+                let r = client.key(params)?;
+                finish_input(client, r, no_wait, timeout)?
+            }
+            Action::Click {
+                x,
+                y,
+                button,
+                hold,
+                no_wait,
+            } => {
+                let mut params = json!({ "button": button.as_value(), "state": "tap" });
+                match (x, y) {
+                    (Some(x), Some(y)) => params["position"] = json!([x, y]),
+                    (None, None) => {}
+                    _ => bail!("give both x and y"),
+                }
+                if let Some(h) = hold {
+                    params["hold_frames"] = json!(h);
+                }
+                let r = client.mouse(params)?;
+                let reply = finish_input(client, r, no_wait, timeout)?;
+                warn_headless_interaction(client);
+                reply
+            }
+            Action::Mouse(cmd) => {
+                let r = match cmd {
+                    MouseCmd::Move {
+                        x, y, frames: None, ..
+                    } => client.cursor(json!({ "position": [x, y] }))?,
+                    MouseCmd::Move {
+                        x,
+                        y,
+                        frames: Some(frames),
+                        via,
+                        linear,
+                    } => client.drag(json!({
+                        "to": [x, y],
+                        "via": parse_points(&via)?,
+                        "frames": frames,
+                        "ease": if linear { "linear" } else { "smooth" },
+                    }))?,
+                    MouseCmd::Drag {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        frames,
+                        button,
+                        via,
+                        linear,
+                    } => client.drag(json!({
+                        "from": [x1, y1],
+                        "to": [x2, y2],
+                        "via": parse_points(&via)?,
+                        "frames": frames,
+                        "button": button.as_value(),
+                        "ease": if linear { "linear" } else { "smooth" },
+                    }))?,
+                    MouseCmd::Motion { dx, dy } => client.cursor(json!({ "delta": [dx, dy] }))?,
+                    MouseCmd::Down { button } => {
+                        client.mouse(json!({ "button": button.as_value(), "state": "press" }))?
+                    }
+                    MouseCmd::Up { button } => {
+                        client.mouse(json!({ "button": button.as_value(), "state": "release" }))?
+                    }
+                    MouseCmd::Scroll { y, x, pixels } => client.scroll(json!({
+                        "x": x, "y": y, "unit": if pixels { "pixel" } else { "line" }
+                    }))?,
+                };
+                let reply = finish_input(client, r, false, timeout)?;
+                warn_headless_interaction(client);
+                reply
+            }
+            Action::Pause => Reply::Status(client.pause()?),
+            Action::Resume => Reply::Status(client.resume()?),
+            Action::Step {
+                frames,
+                dt,
+                no_wait,
+            } => {
+                if dt.is_some_and(|dt| Duration::try_from_secs_f64(dt).is_err()) {
+                    bail!("--dt must be a finite, nonnegative duration");
+                }
+                Reply::Status(client.step(frames, dt, !no_wait, timeout)?)
+            }
+            Action::Speed { factor } => Reply::Status(client.set_time(json!({ "speed": factor }))?),
+            Action::Wait {
+                until: Some(expr), ..
+            } => Reply::Condition(condition::wait(client, &expr, timeout)?),
+            Action::Wait {
+                frames,
+                until: None,
+            } => Reply::Status(client.wait_frames(frames.unwrap_or(1), timeout)?),
+        })
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     #[cfg(unix)]
     if let Cmd::LogPump { file, max } = &cli.cmd {
@@ -1186,35 +1485,26 @@ fn run(cli: Cli) -> Result<()> {
             *max,
         )?);
     }
-    let client = BrpClient::new(cli.url.clone());
-    let timeout = Duration::from_secs_f64(cli.timeout);
+    let mut timeout = Duration::try_from_secs_f64(cli.timeout).context("invalid --timeout")?;
     let out = Out {
         json: cli.json,
         short: cli.short,
     };
 
-    // Verifying against a process that predates the latest build is the easiest way
-    // to "confirm" a change that is not running, so say so on every command.
-    if !matches!(
-        cli.cmd,
-        Cmd::Skill(_) | Cmd::Run { .. } | Cmd::Stop | Cmd::Share { .. }
-    ) && let Ok(status) = client.status()
-        && status["process"]["stale"] == true
+    if let Cmd::Run {
+        isolated,
+        headless,
+        size,
+        restart,
+        log,
+        log_max,
+        ready_timeout,
+        command,
+    } = cli.cmd
     {
-        eprintln!("warning: {STALE_WARNING}");
-    }
-
-    match cli.cmd {
-        Cmd::Run {
-            headless,
-            size,
-            restart,
-            log,
-            log_max,
-            ready_timeout,
-            command,
-        } => run_game(
-            &client,
+        return launch(
+            cli.url.as_deref(),
+            isolated,
             &out,
             RunArgs {
                 headless,
@@ -1225,14 +1515,69 @@ fn run(cli: Cli) -> Result<()> {
                 ready_timeout,
                 command,
             },
-        )?,
+        );
+    }
+
+    let mut _stop_guard = None;
+    let session = if cli.url.is_none() && !matches!(cli.cmd, Cmd::Skill(_) | Cmd::Share { .. }) {
+        let slot = session::Slot::here()?;
+        if matches!(cli.cmd, Cmd::Stop) && slot.exists()? {
+            _stop_guard = Some(slot.lock()?);
+        }
+        slot.read()?
+    } else {
+        None
+    };
+    let mut client = match &session {
+        Some(s) => s.client(),
+        None => BrpClient::new(cli.url.as_deref().unwrap_or(DEFAULT_URL)),
+    };
+
+    // Verifying against a process that predates the latest build is the easiest way
+    // to "confirm" a change that is not running, so say so on every command.
+    if !matches!(cli.cmd, Cmd::Skill(_) | Cmd::Stop | Cmd::Share { .. }) {
+        // A slow server must not add a second, independent ten-second
+        // status timeout ahead of a conditional wait.
+        let condition = matches!(cli.cmd, Cmd::Action(Action::Wait { until: Some(_), .. }));
+        let started = std::time::Instant::now();
+        if condition {
+            client.timeout = timeout;
+        }
+        let status = if let Some(s) = &session {
+            Some(s.live(&client)?.with_context(|| format!(
+                "no matching isolated game at {} (stopped or stale session); use `run --isolated` to launch again. Last log: {}",
+                client.url(), s.log.display()
+            ))?)
+        } else {
+            client.status().ok()
+        };
+        if condition {
+            timeout = timeout.saturating_sub(started.elapsed());
+        }
+        if status.is_some_and(|s| s["process"]["stale"] == true) {
+            eprintln!("warning: {STALE_WARNING}");
+        }
+    }
+
+    match cli.cmd {
+        Cmd::Run { .. } => unreachable!(),
         Cmd::LogPump { .. } => bail!("log-pump is only available on Unix"),
-        Cmd::Stop => match stop_game(&client)? {
-            Some(what) if out.json => out.value(json!({ "stopped": what })),
-            Some(what) => println!("stopped {what}"),
-            None if out.json => out.value(json!({ "stopped": null })),
-            None => println!("no game is running at {}", client.url()),
-        },
+        Cmd::Stop => {
+            let stopped = if let Some(session) = session {
+                session
+                    .live(&client)?
+                    .map(|status| session::stop(&session, &status))
+                    .transpose()?
+            } else {
+                stop_game(&client)?
+            };
+            match stopped {
+                Some(what) if out.json => out.value(json!({ "stopped": what })),
+                Some(what) => println!("stopped {what}"),
+                None if out.json => out.value(json!({ "stopped": null })),
+                None => println!("no game is running at {}", client.url()),
+            }
+        }
         Cmd::Status => {
             let s = client.status()?;
             if out.json {
@@ -1468,32 +1813,6 @@ fn run(cli: Cli) -> Result<()> {
                 out.value(client.schema(params)?);
             }
         }
-        Cmd::Screenshot {
-            out: path,
-            camera,
-            window,
-        } => {
-            let path = path.unwrap_or_else(|| PathBuf::from("screenshot.png"));
-            let abs = std::env::current_dir()?.join(&path);
-            let mut params = json!({ "path": abs });
-            if let Some(c) = camera {
-                params["camera"] = json!(entity_bits(&client, &c)?);
-            }
-            if let Some(w) = window {
-                params["window"] = json!(entity_bits(&client, &w)?);
-            }
-            let r = client.screenshot(params, timeout)?;
-            if out.json {
-                out.value(r);
-            } else {
-                println!(
-                    "saved {} ({}x{})",
-                    r["path"].as_str().unwrap_or(""),
-                    r["width"],
-                    r["height"]
-                );
-            }
-        }
         Cmd::Record(RecordCmd::Start {
             out: path,
             fps,
@@ -1597,99 +1916,6 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Cmd::Key {
-            keys,
-            down,
-            up,
-            hold,
-            no_wait,
-        } => {
-            if keys.is_empty() {
-                bail!("give at least one key, e.g. Space, KeyW, ArrowLeft, Enter, Escape");
-            }
-            let keys: Vec<String> = keys.into_iter().map(normalize_key).collect();
-            let state = if down {
-                "press"
-            } else if up {
-                "release"
-            } else {
-                "tap"
-            };
-            let mut params = json!({ "keys": keys, "state": state });
-            if let Some(h) = hold {
-                params["hold_frames"] = json!(h);
-            }
-            let r = client.key(params)?;
-            finish_input(&client, &out, r, no_wait, timeout)?;
-        }
-        Cmd::Click {
-            x,
-            y,
-            button,
-            hold,
-            no_wait,
-        } => {
-            let mut params = json!({ "button": button.as_value(), "state": "tap" });
-            match (x, y) {
-                (Some(x), Some(y)) => params["position"] = json!([x, y]),
-                (None, None) => {}
-                _ => bail!("give both x and y"),
-            }
-            if let Some(h) = hold {
-                params["hold_frames"] = json!(h);
-            }
-            let r = client.mouse(params)?;
-            finish_input(&client, &out, r, no_wait, timeout)?;
-            warn_headless_interaction(&client);
-        }
-        Cmd::Mouse(cmd) => {
-            let r = match cmd {
-                MouseCmd::Move {
-                    x, y, frames: None, ..
-                } => client.cursor(json!({ "position": [x, y] }))?,
-                MouseCmd::Move {
-                    x,
-                    y,
-                    frames: Some(frames),
-                    via,
-                    linear,
-                } => client.drag(json!({
-                    "to": [x, y],
-                    "via": parse_points(&via)?,
-                    "frames": frames,
-                    "ease": if linear { "linear" } else { "smooth" },
-                }))?,
-                MouseCmd::Drag {
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    frames,
-                    button,
-                    via,
-                    linear,
-                } => client.drag(json!({
-                    "from": [x1, y1],
-                    "to": [x2, y2],
-                    "via": parse_points(&via)?,
-                    "frames": frames,
-                    "button": button.as_value(),
-                    "ease": if linear { "linear" } else { "smooth" },
-                }))?,
-                MouseCmd::Motion { dx, dy } => client.cursor(json!({ "delta": [dx, dy] }))?,
-                MouseCmd::Down { button } => {
-                    client.mouse(json!({ "button": button.as_value(), "state": "press" }))?
-                }
-                MouseCmd::Up { button } => {
-                    client.mouse(json!({ "button": button.as_value(), "state": "release" }))?
-                }
-                MouseCmd::Scroll { y, x, pixels } => client.scroll(json!({
-                    "x": x, "y": y, "unit": if pixels { "pixel" } else { "line" }
-                }))?,
-            };
-            finish_input(&client, &out, r, false, timeout)?;
-            warn_headless_interaction(&client);
-        }
         Cmd::Logs {
             since,
             level,
@@ -1752,15 +1978,13 @@ fn run(cli: Cli) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
-        Cmd::Pause => status_or_json(&out, client.pause()?),
-        Cmd::Resume => status_or_json(&out, client.resume()?),
-        Cmd::Step {
-            frames,
-            dt,
-            no_wait,
-        } => status_or_json(&out, client.step(frames, dt, !no_wait, timeout)?),
-        Cmd::Speed { factor } => status_or_json(&out, client.set_time(json!({ "speed": factor }))?),
-        Cmd::Wait { frames } => status_or_json(&out, client.wait_frames(frames, timeout)?),
+        Cmd::Action(action) => action.execute(&client, timeout)?.print(&out),
+        Cmd::Batch { commands } => {
+            scenario::run(&client, &out, timeout, scenario::batch(commands)?)?
+        }
+        Cmd::Scenario(ScenarioCmd::Run { file }) => {
+            scenario::run(&client, &out, timeout, scenario::read(&file)?)?
+        }
         Cmd::Call { method, params } => {
             let params = params.as_deref().map(parse_json).transpose()?;
             if method.contains("+watch") {
@@ -2191,8 +2415,6 @@ fn ok(out: &Out) {
     }
 }
 
-/// Report a queued input and, unless `no_wait`, block until the game has run
-/// enough frames to consume it (so a following `get` observes the effect).
 /// Parse `X,Y` arguments.
 fn parse_points(points: &[String]) -> Result<Vec<[f32; 2]>> {
     points
@@ -2206,29 +2428,13 @@ fn parse_points(points: &[String]) -> Result<Vec<[f32; 2]>> {
         .collect()
 }
 
-fn finish_input(
-    client: &BrpClient,
-    out: &Out,
-    r: Value,
-    no_wait: bool,
-    timeout: Duration,
-) -> Result<()> {
+fn finish_input(client: &BrpClient, r: Value, no_wait: bool, timeout: Duration) -> Result<Reply> {
     let horizon = r["horizon_frames"].as_u64().unwrap_or(1) as u32;
     if !no_wait {
         // +1: the queue is drained at the start of the frame after the request.
         client.wait_frames(horizon + 1, timeout)?;
     }
-    if out.json {
-        out.value(r);
-    } else if no_wait {
-        println!(
-            "queued ({} pending, delivered over the next {} frame(s))",
-            r["queued"], horizon
-        );
-    } else {
-        println!("done ({} frame(s))", horizon + 1);
-    }
-    Ok(())
+    Ok(Reply::Input(r, no_wait))
 }
 
 /// bevy_ui's deprecated `Interaction` only follows cameras that target a window, so in a
@@ -2252,14 +2458,6 @@ fn warn_headless_interaction(client: &BrpClient) {
              here (picking events such as `PointerClick`, and `Hovered`/`Pressed`, do). Use a \
              windowed `bevy-agent run` to check `Interaction`-driven buttons."
         );
-    }
-}
-
-fn status_or_json(out: &Out, s: Value) {
-    if out.json {
-        out.value(s);
-    } else {
-        print_status(&s);
     }
 }
 
@@ -2536,24 +2734,24 @@ mod tests {
     fn numeric_arguments_take_negative_numbers() {
         assert!(matches!(
             parse(&["speed", "-1e-0"]),
-            Ok(Cmd::Speed { factor }) if factor == -1.0
+            Ok(Cmd::Action(Action::Speed { factor })) if factor == -1.0
         ));
         assert!(matches!(
             parse(&["click", "-5", "-1e1", "--button", "right"]),
-            Ok(Cmd::Click { x: Some(x), y: Some(y), .. }) if x == -5.0 && y == -10.0
+            Ok(Cmd::Action(Action::Click { x: Some(x), y: Some(y), .. })) if x == -5.0 && y == -10.0
         ));
         assert!(matches!(
             parse(&["mouse", "motion", "-12.5", "-3e0"]),
-            Ok(Cmd::Mouse(MouseCmd::Motion { dx, dy })) if dx == -12.5 && dy == -3.0
+            Ok(Cmd::Action(Action::Mouse(MouseCmd::Motion { dx, dy }))) if dx == -12.5 && dy == -3.0
         ));
         assert!(matches!(
             parse(&["mouse", "scroll", "-2", "--x", "-1"]),
-            Ok(Cmd::Mouse(MouseCmd::Scroll { y, x, .. })) if y == -2.0 && x == -1.0
+            Ok(Cmd::Action(Action::Mouse(MouseCmd::Scroll { y, x, .. }))) if y == -2.0 && x == -1.0
         ));
         match parse(&[
             "mouse", "move", "-10", "-20", "--frames", "5", "--via", "-5,10",
         ]) {
-            Ok(Cmd::Mouse(MouseCmd::Move { x, y, via, .. })) => {
+            Ok(Cmd::Action(Action::Mouse(MouseCmd::Move { x, y, via, .. }))) => {
                 assert_eq!((x, y), (-10.0, -20.0));
                 assert_eq!(via, ["-5,10"]);
             }
@@ -2562,7 +2760,7 @@ mod tests {
         match parse(&[
             "mouse", "drag", "-1", "-2", "-3", "-4", "--via", "-5,-6", "--linear",
         ]) {
-            Ok(Cmd::Mouse(MouseCmd::Drag {
+            Ok(Cmd::Action(Action::Mouse(MouseCmd::Drag {
                 x1,
                 y1,
                 x2,
@@ -2570,7 +2768,7 @@ mod tests {
                 via,
                 linear,
                 ..
-            })) => {
+            }))) => {
                 assert_eq!((x1, y1, x2, y2), (-1.0, -2.0, -3.0, -4.0));
                 assert_eq!(via, ["-5,-6"]);
                 assert!(linear);

@@ -59,7 +59,7 @@ cargo run -p bevy_agent_harness --example demo     # a small game to play with
 bevy-agent run -- cargo run             start the game in the background, wait until it answers
 bevy-agent run --headless --size 1280x720 -- cargo run     no window, fixed size, no real input
 bevy-agent run --restart -- cargo run   stop the running game first (do this after a rebuild)
-bevy-agent stop                         clean exit, then kill
+bevy-agent stop                         stop the selected game
 bevy-agent status                       frame, fps, time, pause state, windows, cameras, pid/binary
 bevy-agent ls --short                   entity tree with names and components
 bevy-agent get @Player                  all components of the entity named "Player"
@@ -94,7 +94,7 @@ strip module paths from type names, `--timeout`. Entities can be written as the 
 
 `run` fails with the tail of the game's output if the command exits or the game never answers,
 and refuses to start while another game is answering on the same URL. The game's stdout and
-stderr go to `bevy-agent-<port>.log` in the temp dir (`--log` to change), which is kept under
+stderr normally go to `bevy-agent-<port>.log` in the temp dir (`--log` to change), which is kept under
 32 MiB (`run --log-max 8M` or `BEVY_AGENT_LOG_MAX` to change): a line repeated back to back is
 written once with a count, and past the limit the middle of the log is dropped, so the file
 always holds the start of the run and the newest output, with a line between them saying how much
@@ -116,6 +116,91 @@ exits 0 and reports unreadable components inline as `"$error"`.
 plumbing components (`ViewVisibility`, `RenderEntity`, ...) unless you pass `--all`. A bare
 `get @Player` hides the same plumbing components (and says how many); name one or pass `--all`
 (alias `--verbose`) to see it. Output keeps vectors on one line; `--json` is strict, unfiltered JSON.
+
+#### Isolate a checkout and wait for the game
+
+Reinstall the CLI with `cargo install --path crates/bevy_agent_harness --force`, update the
+game's harness dependency and rebuild the game for isolation and grouped edits. Conditional
+waits use existing BRP resource methods. Refresh installed skills with
+`bevy-agent skill install --for all --force` in the game checkout.
+
+```sh
+bevy-agent run --headless --isolated -- cargo run
+bevy-agent wait --until Loading.done=true --timeout 90
+bevy-agent status
+bevy-agent stop
+```
+
+`--isolated` picks a free loopback port for the harness's built-in HTTP server, even with
+`with_port(...)`. It also gives Bevy's render server its own ephemeral port. The CLI prints
+the URL and per-run capped log path and includes both in `run --json`. Run subsequent commands
+from anywhere under the same Git root (outside Git, under the launch directory). Discovery
+uses the canonical path and private state in the user's temp directory. Use the same user
+and temp directory across commands. Each discovered request targets a unique launch ID.
+An exited game or a reused port leaves a stale session. Commands refuse to fall through to
+another game, and repeated `stop` is safe. Isolated stop uses the scoped exit request and
+never kills a PID from disk or the server.
+
+`run --restart` preserves isolation. After stopping, use a plain `run` to return to the
+default endpoint. `--url` and `BEVY_AGENT_URL` bypass discovery, so omit both when using
+`--isolated`. Ordinary launches still honor the game's configured port. Custom transports
+need explicit routing. Isolation prevents accidental cross-talk, and ordinary BRP clients
+can still access the loopback endpoint.
+
+`run` waits for BRP to answer. For game readiness, wait for a registered, serializable
+resource field that stays set. Inspect `resource get Loading` for the JSON shape. Use a
+unique short name or full type path, dotted fields and array indices. Scalar resources
+work too. Comparisons accept JSON on the right, with `=`, `==`, `!=` and numeric
+`<`, `<=`, `>`, `>=`. Quote the expression in the shell to preserve string quotes and operators.
+
+```sh
+bevy-agent wait --until 'Level.name="Inn"'
+bevy-agent wait --until 'Jobs.items[0].progress>=0.9'
+bevy-agent wait --until 'Score>=1' --timeout 10 --json
+```
+
+The CLI samples the resource until it matches or the wall-clock timeout expires (default
+30 seconds). Missing registered resources can appear later. Unknown names, invalid fields
+and reflection errors fail with a diagnostic. `--json` reports `matched`, `condition`,
+`elapsed_ms` and the last observed value (`last`) when available. Failure exits nonzero.
+Use `wait 30` for rendered frames and `step 30` for controlled game time.
+
+#### Batch edits and replay captures
+
+```sh
+bevy-agent batch 'resource mutate CameraOrbit pitch -0.2' 'mutate @Player Transform translation.x -90'
+bevy-agent batch <<'STEPS'
+pause
+resource mutate Clock hour 12
+resource mutate CameraOrbit focus '[-90, 5.5, -226]'
+mutate @Player Transform translation '[-90, 0, -226]'
+step 1
+screenshot -o interior.png
+resume
+STEPS
+```
+
+Save the same commands as a JSON array of strings for `scenario run FILE`. Try the
+[demo scenario](crates/bevy_agent_harness/examples/preview.json) from the workspace root. It captures the same view before
+and after 36 frames of movement.
+
+```sh
+bevy-agent run --headless --isolated -- cargo run -p bevy_agent_harness --example demo
+bevy-agent scenario run crates/bevy_agent_harness/examples/preview.json --json
+bevy-agent stop
+```
+
+`batch` also reads a JSON array from stdin. Each string uses CLI arguments with shell-style
+quoting, without shell execution or expansion. Relative screenshot paths start at the CLI's
+working directory. After resolving names, adjacent `mutate`, `insert`, `resource mutate` and
+`resource set` commands share one `harness.batch` request and one game frame. Other commands
+run in order and separate edit groups. Supported commands are `wait`, `pause`, `resume`,
+`step`, `speed`, `key`, `click`, `mouse` and `screenshot`. Blocking steps inherit the outer
+`--timeout` unless overridden on the step. Use `--json` on the invocation for one report.
+
+An error stops execution and identifies the one-based step and command. Earlier edits
+remain applied, including successful edits in the same group. A failure can leave time
+paused or a key held. Release inputs and resume or restart before retrying.
 
 ### 3. Write tests
 

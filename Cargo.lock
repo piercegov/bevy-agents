@@ -482,6 +482,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "shlex",
  "tracing",
  "tracing-log",
  "tracing-subscriber",

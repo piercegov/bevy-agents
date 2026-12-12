@@ -3,6 +3,7 @@
 //! ```text
 //! bevy-agent run -- cargo run -p bevy_agent_harness --example demo
 //! bevy-agent status
+//! bevy-agent scenario run crates/bevy_agent_harness/examples/preview.json
 //! bevy-agent ls --short
 //! bevy-agent key Space          # player takes damage
 //! bevy-agent click 200 100      # spawns a coin at the cursor
@@ -18,6 +19,7 @@
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
+use bevy::render::{ExtractSchedule, MainWorld, RenderApp, render_resource::PipelineCache};
 use bevy_agent_harness::AgentHarnessPlugin;
 
 #[derive(Component, Reflect, Debug, Default)]
@@ -39,6 +41,13 @@ struct Coin;
 #[derive(Resource, Reflect, Debug, Default)]
 #[reflect(Resource)]
 struct Score(u32);
+
+/// A small reflected readiness signal for the preview scenario.
+#[derive(Resource, Reflect, Default)]
+#[reflect(Resource)]
+struct Loading {
+    done: bool,
+}
 
 /// Trigger to restore health: `bevy-agent event trigger Heal '{"amount": 5}'`.
 #[derive(Event, Reflect, Debug)]
@@ -63,7 +72,8 @@ struct SpawnCoin {
 }
 
 fn main() {
-    App::new()
+    let mut app = App::new();
+    app
         // `agent_plugins` lets `bevy-agent run --headless` start this without a window.
         .add_plugins(bevy_agent_harness::agent_plugins(DefaultPlugins.set(
             LogPlugin {
@@ -83,6 +93,8 @@ fn main() {
         .add_message::<SpawnCoin>()
         .add_observer(heal)
         .init_resource::<Score>()
+        .register_type::<Loading>()
+        .init_resource::<Loading>()
         .add_systems(Startup, setup)
         .add_systems(
             Update,
@@ -94,8 +106,16 @@ fn main() {
                 spawn_requested_coins,
                 collect_coins,
             ),
-        )
-        .run();
+        );
+    app.sub_app_mut(RenderApp)
+        .add_systems(ExtractSchedule, ready_for_preview);
+    app.run();
+}
+
+// Startup can finish before the first sprite pipelines are compiled.
+fn ready_for_preview(mut main: ResMut<MainWorld>, pipelines: Res<PipelineCache>) {
+    main.resource_mut::<Loading>().done =
+        pipelines.pipelines().next().is_some() && pipelines.waiting_pipelines().next().is_none();
 }
 
 fn setup(mut commands: Commands) {

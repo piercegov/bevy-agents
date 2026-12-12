@@ -131,6 +131,64 @@ bevy-agent key space
 bevy-agent event read PlayerDamaged --expect   # prints the events; exit 1 if there were none
 ```
 
+## Worktrees, game readiness and matched screenshots
+
+When other checkouts may be running, use `bevy-agent run --headless --isolated -- cargo run`.
+The built-in harness HTTP server gets a free loopback port. Later commands in the same
+Git checkout (including subdirectories) discover that launch. Outside Git, stay under the
+launch directory. Use the same user and temp directory. Unset `BEVY_AGENT_URL` and omit
+`--url` for discovery. Explicit URLs always select that endpoint directly.
+
+`run --restart` keeps isolation. After `stop` or a crash, discovery refuses to switch to
+another game, even if the port has been reused. Launch again with `--isolated`, or use
+a plain `run` after stopping to return to the default. Reinstall the CLI and rebuild the game
+with the updated harness for isolation and grouped edits. Refresh installed copies with
+`bevy-agent skill install --for all --force`.
+
+An answering server can still be loading. Inspect `resource get Loading` and wait for a
+persistent game signal before editing or capturing. Use your game's reflected names.
+
+```sh
+bevy-agent wait --until Loading.done=true --timeout 90
+bevy-agent wait --until 'Level.name="Inn"' --json
+bevy-agent wait --until 'Jobs.items[0].progress>=0.9'
+bevy-agent batch 'resource mutate CameraOrbit pitch -0.2' 'mutate @Player Transform translation.x -90'
+bevy-agent scenario run tools/scenarios/house-interior.json --json
+```
+
+Conditions sample the JSON shape from `resource get`. Use typed JSON values with `=`, `==`,
+`!=` or numeric `<`, `<=`, `>`, `>=`. Scalars work too (`Score=0`). A timeout exits nonzero
+and includes the last observation if available. `--json` includes `matched` and `last`.
+A paused clock can prevent progress, so wait before pausing or step deliberately.
+
+Scenario files are JSON arrays of CLI command strings. For example, save the following
+with names and values appropriate for the game.
+
+```json
+[
+  "wait --until Loading.done=true --timeout 90",
+  "pause",
+  "resource mutate Clock hour 12",
+  "resource mutate CameraOrbit pitch -0.2",
+  "resource mutate CameraOrbit focus '[-90, 5.5, -226]'",
+  "mutate @Player Transform translation '[-90, 0, -226]'",
+  "step 1",
+  "screenshot -o day.png",
+  "resource mutate Clock hour 21",
+  "step 1",
+  "screenshot -o night.png",
+  "resume"
+]
+```
+
+`batch` accepts quoted commands or stdin (one command per line or the same JSON array).
+Use shell-style quoting inside a step. No shell runs. Adjacent `mutate`, `insert`,
+`resource mutate` and `resource set` writes share one request and one frame. Separate
+groups with `wait`, `pause`, `step`, `resume`, `speed`, `key`, `click`, `mouse` or `screenshot`.
+The CLI waits for each operation, then stops on the first error with the step number
+and command. Earlier changes remain applied. Release held input or resume as needed.
+Inspect each PNG after the run. Paths are relative to the CLI working directory.
+
 ## Recording a demo video
 
 When the user wants to see a change in action (or asks for a demo), record a short clip and
@@ -183,6 +241,9 @@ after 60 minutes without a request (`--idle-minutes`).
 | Need | Command |
 |---|---|
 | Start / stop the game | `bevy-agent run --headless -- cargo run`, `run --restart -- cargo run`, `bevy-agent stop` |
+| Multiple checkouts | `bevy-agent run --headless --isolated -- cargo run` |
+| Game ready | `bevy-agent wait --until Loading.done=true --timeout 90` |
+| Matched previews | `bevy-agent scenario run preview.json`, `bevy-agent batch < preview.json` |
 | What is running | `bevy-agent status` (frame, window size, pid and binary, `STALE`, `headless`) |
 | Entity tree (names, components) | `bevy-agent ls --short`, `ls --with Enemy`, `ls --all` for internals |
 | One entity | `bevy-agent get @Player`, `get 424v0 Transform Health`, `get @Player --all` for plumbing components |
@@ -265,8 +326,7 @@ in the game plugin under `cfg(test)` or accept the warnings in the log.
 ## Gotchas
 
 - `bevy-agent` needs the game running; "could not reach" means it is not, or the port differs.
-  Only one game can bind a port; use `AgentHarnessPlugin::default().with_port(...)` and `--url`
-  to run several (`run` and `stop` act on the game at `--url`).
+  Use `run --isolated` for multiple checkouts. Explicit `with_port(...)` and `--url` still work.
 - Headless limits: the deprecated bevy_ui `Interaction` never reacts to the cursor in a headless
   run (Bevy only feeds it from window cameras), and `click` prints a note when the game uses it.
   Picking (`PointerClick` observers), `Hovered`/`Pressed` (its 0.20 replacements),

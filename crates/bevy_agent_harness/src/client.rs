@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use bevy::asset::uuid::Uuid;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -60,6 +61,7 @@ impl RpcResponse {
 /// Blocking BRP client.
 pub struct BrpClient {
     url: String,
+    session: Option<Uuid>,
     agent: ureq::Agent,
     next_id: AtomicU64,
     components: Mutex<Option<Vec<String>>>,
@@ -72,6 +74,7 @@ impl BrpClient {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            session: None,
             agent: ureq::AgentBuilder::new().build(),
             next_id: AtomicU64::new(1),
             components: Mutex::new(None),
@@ -85,12 +88,33 @@ impl BrpClient {
         Self::new(format!("http://127.0.0.1:{port}"))
     }
 
+    /// Address only the game launched with this id, even if another game
+    /// subsequently binds the same port.
+    pub fn for_session(mut self, id: Uuid) -> Self {
+        self.session = Some(id);
+        self
+    }
+
+    /// A client for the same target with a separate request timeout and caches.
+    pub fn with_timeout(&self, timeout: Duration) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            session: self.session,
+            timeout,
+            ..Self::new(&self.url)
+        }
+    }
+
     pub fn url(&self) -> &str {
         &self.url
     }
 
     fn request_body(&self, method: &str, params: Option<Value>) -> Value {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let scoped = self
+            .session
+            .map(|id| crate::harness::session::method(id, method));
+        let method = scoped.as_deref().unwrap_or(method);
         let mut body = json!({ "jsonrpc": "2.0", "id": id, "method": method });
         if let Some(p) = params {
             body["params"] = p;
@@ -211,7 +235,14 @@ impl BrpClient {
             .as_array()
             .map(|a| {
                 a.iter()
-                    .filter_map(|m| m["name"].as_str().map(String::from))
+                    .filter_map(|m| m["name"].as_str())
+                    .filter(|name| {
+                        !name
+                            .strip_prefix("session.")
+                            .and_then(|s| s.split_once('.'))
+                            .is_some_and(|(id, _)| Uuid::parse_str(id).is_ok())
+                    })
+                    .map(String::from)
                     .collect()
             })
             .unwrap_or_default())
@@ -728,6 +759,23 @@ pub fn short_name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_requests_keep_the_launch_id_across_timeout_changes() {
+        let id = Uuid::new_v4();
+        let plain = BrpClient::local(12345);
+        assert_eq!(
+            plain.request_body("harness.exit", None)["method"],
+            "harness.exit"
+        );
+        let scoped = plain.for_session(id).with_timeout(Duration::from_secs(1));
+        for name in ["harness.exit", "harness.batch", "harness.wait_frame+watch"] {
+            assert_eq!(
+                scoped.request_body(name, None)["method"],
+                format!("session.{id}.{name}")
+            );
+        }
+    }
 
     #[test]
     fn short_names() {
