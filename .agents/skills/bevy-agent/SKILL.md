@@ -63,6 +63,7 @@ not trivial rules or documentation changes.
 bevy-agent run --headless --size 1280x720 -- cargo run
 # 2. orient yourself
 bevy-agent status
+bevy-agent diagnostics --json
 bevy-agent ls --short
 # 3. drive the game and observe
 bevy-agent key space
@@ -189,6 +190,35 @@ The CLI waits for each operation, then stops on the first error with the step nu
 and command. Earlier changes remain applied. Release held input or resume as needed.
 Inspect each PNG after the run. Paths are relative to the CLI working directory.
 
+## Diagnose a slow or failed capture
+
+Run `bevy-agent diagnostics --json` twice. Compare `frame`, `render.completed`
+and `render.age_ms`. The wall interval includes frame pacing. Main and render
+schedule times are measured on the CPU and may overlap. `simulation_ms` and
+the Bevy clock FPS in status can reflect manual steps. A missing render app
+or unavailable timing (including GPU execution) is null.
+
+- Check `render.pipelines` for queued, compiling, waiting-for-shader and failed
+  counts and example labels. Inspect the error before retrying a failed shader.
+  Even zero pending pipelines cannot establish game readiness. A screenshot
+  can succeed while showing only the background. Check `pipelines_pending_at_request`
+  in its JSON and wait on the game's loading signal before capturing again.
+- For an old `screenshots.in_flight` ID, check the target and whether Bevy has
+  started capture (`awaiting_readback`). For video compare `pending_readbacks`
+  with `frames_written`. If readbacks finished, check ffmpeg and output storage.
+- On timeout keep the condition's last observation, step and diagnostic hint.
+  `diagnostics_fresh: false` means BRP could not provide a fresh sample within
+  250 ms. Inspect the run log for a stalled frame, server overload or crash.
+
+Finish with `bevy-agent stop --json`. Check the exit status and `outcome`.
+Only `clean` and `already_stopped` succeed. The harness keeps driving pending
+captures, encoding and pipeline work, then waits on the last GPU submission.
+Inspect `drain`, `code`, `signal` and the run log on failure. A timeout can be
+checked again. Do not use a repeated stop to dismiss an earlier crash. Launch
+the actual game binary or an exec wrapper for verifiable exit status. A separate
+wrapper returning zero, an unmanaged endpoint or a missing wait status can give
+`unknown`. Rebuild both the CLI and game to get the full report.
+
 ## Recording a demo video
 
 When the user wants to see a change in action (or asks for a demo), record a short clip and
@@ -206,6 +236,12 @@ bevy-agent record stop --share    # prints the saved file and a `watch http://..
 bevy-agent resume
 ```
 
+For higher quality use `record start --quality high -o clip.mp4`. H.264 uses
+slow / CRF 17 instead of the default veryfast / CRF 20. Both use yuv420p.
+MP4, MOV, M4V and MKV support high. WebM and GIF require normal. A custom
+`BEVY_AGENT_FFMPEG` executable still works. Batch and scenario steps accept
+`record start` and `record stop`. Run `share` separately after the scenario.
+
 The video follows *game* time, one video frame per 1/60 s of it. While the game is paused
 nothing is added, so the time you spend between commands never shows up, and `step N` adds
 exactly N frames: script the demo with `pause` + `step` and it comes out smooth and
@@ -213,7 +249,7 @@ repeatable. Without `pause` it records in real time, including every gap between
 commands. Keep clips short (5 to 20 s) and show the feature being used, not just the result;
 a recording stops by itself after `--max-seconds` (default 120) of game time. Use
 `--fps 30` or a `.gif` name for something small enough to embed. `status` shows a running
-recording; stopping the game finishes the file first.
+recording; stopping the game attempts to finish the file and reports failures.
 
 For mouse-driven features (camera pan, dragging objects, hover effects) use
 `bevy-agent mouse drag X1 Y1 X2 Y2 --button right --frames 60` or
@@ -245,6 +281,7 @@ after 60 minutes without a request (`--idle-minutes`).
 | Game ready | `bevy-agent wait --until Loading.done=true --timeout 90` |
 | Matched previews | `bevy-agent scenario run preview.json`, `bevy-agent batch < preview.json` |
 | What is running | `bevy-agent status` (frame, window size, pid and binary, `STALE`, `headless`) |
+| Pipeline, capture and timing health | `bevy-agent diagnostics`, `diagnostics --json` |
 | Entity tree (names, components) | `bevy-agent ls --short`, `ls --with Enemy`, `ls --all` for internals |
 | One entity | `bevy-agent get @Player`, `get 424v0 Transform Health`, `get @Player --all` for plumbing components |
 | Query | `bevy-agent query --with Enemy -d Transform -d Health --short` |
@@ -313,6 +350,9 @@ fn jump_leaves_the_ground() {
   `app.with_app(|app| { app.init_asset::<Mesh>(); });` before dependent plugins and before
   populating assets. Add other asset types only as required; a renderer is unnecessary.
 - Visuals: `TestApp::with_rendering(640, 360)` then `screenshot()` or `assert_golden("name")`;
+  `screenshot_with_timeout(Duration)` returns a Result with diagnostics on timeout.
+  The default screenshot limit is 30 wall seconds, checked between updates.
+  Inspect `app.diagnostics()` to compare wall timings with manual time.
   `start_recording("clip.mp4")` ... `stop_recording()` saves a video of the frames in between.
   UI is drawn and `click` reaches picking observers there, and `Hovered`/`Pressed` update; the
   deprecated `Interaction` does not react (same limit as headless runs). Golden PNGs live in `tests/golden/`; the first run creates them, `UPDATE_GOLDEN=1` rewrites

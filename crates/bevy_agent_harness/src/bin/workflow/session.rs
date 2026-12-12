@@ -4,7 +4,6 @@ use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bevy::asset::uuid::Uuid;
@@ -16,7 +15,7 @@ use serde_json::Value;
 pub(super) struct Session {
     root: PathBuf,
     port: u16,
-    id: Uuid,
+    pub id: Uuid,
     pub log: PathBuf,
 }
 
@@ -132,18 +131,7 @@ impl Slot {
     /// cannot leave an advisory lock held.
     pub fn lock(&self) -> Result<File> {
         let dir = self.path.parent().unwrap();
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        if let Err(e) = builder.create(dir)
-            && e.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(e.into());
-        }
-        verify_private(dir)?;
+        ensure_private(dir)?;
         try_lock(&self.path.with_extension("lock"))?
             .context("another run or stop is in progress for this checkout")
     }
@@ -198,19 +186,25 @@ impl Slot {
     }
 }
 
-/// No PID from a stale file or remote server is ever signalled. Only the
-/// launch-specific exit method can stop this process.
-pub(super) fn stop(session: &Session, status: &Value) -> Result<String> {
-    let client = session.client();
-    let exit = client.call("harness.exit", None);
-    if !super::wait_until(Duration::from_secs(5), || !session.listening()) {
-        exit?;
-        bail!(
-            "isolated game at {} has not exited; refusing to signal a PID",
-            client.url()
-        );
+fn ensure_private(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    Ok(super::describe_process(status))
+    if let Err(e) = builder.create(dir)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(e.into());
+    }
+    verify_private(dir)
+}
+
+pub(super) fn private_dir() -> Result<PathBuf> {
+    let dir = state_dir();
+    ensure_private(&dir)?;
+    Ok(dir)
 }
 
 #[cfg(test)]

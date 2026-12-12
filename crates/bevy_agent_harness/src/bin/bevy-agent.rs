@@ -3,6 +3,10 @@
 
 #[path = "workflow/condition.rs"]
 mod condition;
+#[path = "workflow/diagnostics.rs"]
+mod diagnostics;
+#[path = "workflow/process.rs"]
+mod process;
 #[path = "workflow/scenario.rs"]
 mod scenario;
 #[path = "workflow/session.rs"]
@@ -15,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bevy_agent_harness::client::{BrpClient, DEFAULT_URL, EntityNode, short_name};
+use bevy_agent_harness::harness::record::Quality;
 use bevy_agent_harness::{entity_index, format_entity, parse_entity};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
@@ -40,9 +45,9 @@ struct Cli {
     /// Shorten fully-qualified type names in output.
     #[arg(long, global = true)]
     short: bool,
-    /// Timeout in seconds for blocking operations (screenshots, step, wait).
-    #[arg(long, global = true, default_value_t = 30.0)]
-    timeout: f64,
+    /// Timeout in seconds for blocking operations (30, or 120 for record stop).
+    #[arg(long, global = true)]
+    timeout: Option<f64>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -90,6 +95,13 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Wait for the launched command and persist its real OS status.
+    #[command(hide = true)]
+    Supervise {
+        receipt: PathBuf,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     /// Copy stdin into a size-capped log file until stdin ends. `run` starts this
     /// between the game and its log; it exits when the game does.
     #[command(hide = true)]
@@ -103,6 +115,8 @@ enum Cmd {
     Stop,
     /// Frame, time, pause state, entity count, windows, cameras and the game process.
     Status,
+    /// Frame timings, pipeline compilation, screenshots and recording readbacks.
+    Diagnostics,
     /// List the remote methods the game exposes.
     Methods,
     /// Entity hierarchy with names and component lists.
@@ -351,6 +365,9 @@ enum RecordCmd {
         /// .mp4, .mov, .mkv, .webm or .gif.
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// H.264 preset. High uses slow / CRF 17. WebM and GIF require normal.
+        #[arg(long, value_enum, default_value = "normal")]
+        quality: Quality,
         /// Video frames per second of game time (default 60).
         #[arg(long)]
         fps: Option<f64>,
@@ -668,17 +685,38 @@ fn main() {
     }
     let cli = Cli::parse();
     let url = cli.url.clone();
+    let stop_json = cli.json && matches!(cli.cmd, Cmd::Stop);
     let workflow_json = cli.json
         && matches!(
             cli.cmd,
-            Cmd::Action(Action::Wait { until: Some(_), .. }) | Cmd::Batch { .. } | Cmd::Scenario(_)
+            Cmd::Action(_)
+                | Cmd::Record(RecordCmd::Start { .. } | RecordCmd::Stop { share: false, .. })
+                | Cmd::Diagnostics
+                | Cmd::Status
+                | Cmd::Batch { .. }
+                | Cmd::Scenario(_)
         );
     if let Err(e) = run(cli) {
-        let text = format!("{e:#}");
-        if workflow_json {
+        let text = diagnostics::error_text(&e);
+        if stop_json {
+            let mut report = e
+                .downcast_ref::<process::StopReport>()
+                .map(|r| r.0.clone())
+                .unwrap_or_else(|| json!({"outcome": "unknown", "ok": false, "stopped": null}));
+            if let Some(d) = e.downcast_ref::<diagnostics::Evidence>() {
+                report["diagnostics"] = d.snapshot.clone();
+                report["diagnostics_fresh"] = json!(d.fresh);
+                report["hint"] = json!(d.hint);
+            }
+            report["error"] = json!(text);
+            println!("{report}");
+        } else if workflow_json {
             println!("{}", scenario::failure(&e));
         }
         eprintln!("error: {text}");
+        if let Some(d) = e.downcast_ref::<diagnostics::Evidence>() {
+            eprintln!("{d}");
+        }
         if text.contains("could not reach") {
             let log = if let Some(url) = url {
                 default_log_path(&url)
@@ -740,25 +778,15 @@ const STALE_WARNING: &str = "the game binary was rebuilt after this process star
     verifying a change";
 
 #[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks for existence.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-}
-#[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn force_kill(pid: u32, group: bool) {
+fn kill_startup_group(pid: u32) {
     let target = pid as libc::pid_t;
-    // SAFETY: plain kill(2) on a pid (or its process group) we started or were told about.
+    // SAFETY: Only called for the process group this run command just created.
     unsafe {
-        libc::kill(if group { -target } else { target }, libc::SIGKILL);
+        libc::kill(-target, libc::SIGKILL);
     }
 }
 #[cfg(not(unix))]
-fn force_kill(_pid: u32, _group: bool) {}
+fn kill_startup_group(_pid: u32) {}
 
 /// Whether `pid` belongs to the process group led by the command `run` spawned.
 #[cfg(unix)]
@@ -780,33 +808,11 @@ fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
         if std::time::Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(
+            Duration::from_millis(100)
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
     }
-}
-
-/// Ask the game to exit, escalate to a kill, and wait until it is really gone.
-/// Returns a description of what was stopped, or `None` if nothing was running.
-fn stop_game(client: &BrpClient) -> Result<Option<String>> {
-    let Ok(status) = client.status() else {
-        return Ok(None);
-    };
-    let what = describe_process(&status);
-    let pid = status["process"]["pid"].as_u64().map(|p| p as u32);
-    // Older plugins have no `harness.exit`; the kill below covers them.
-    let _ = client.call("harness.exit", None);
-    let gone = |client: &BrpClient| client.status().is_err() && !pid.is_some_and(process_alive);
-    if !wait_until(Duration::from_secs(5), || gone(client)) {
-        if let Some(pid) = pid {
-            force_kill(pid, false);
-        }
-        if !wait_until(Duration::from_secs(5), || gone(client)) {
-            bail!(
-                "the game ({what}) is still answering at {}; kill it by hand",
-                client.url()
-            );
-        }
-    }
-    Ok(Some(what))
 }
 
 struct RunArgs {
@@ -886,7 +892,11 @@ fn launch(url: Option<&str>, isolated: bool, out: &Out, mut args: RunArgs) -> Re
                 describe_process(&status)
             );
         }
-        session::stop(session, &status)?;
+        process::require_clean(&process::stop(
+            &session.client(),
+            Some(session),
+            Duration::from_secs(30),
+        )?)?;
     }
     if isolated || args.restart {
         let (session, _reservation) = slot.begin(args.log.take())?;
@@ -916,7 +926,7 @@ fn run_game(
                 describe_process(&status)
             );
         }
-        stop_game(client)?;
+        process::require_clean(&process::stop(client, None, Duration::from_secs(30))?)?;
     }
 
     let log = args.log.unwrap_or_else(|| default_log_path(client.url()));
@@ -926,9 +936,9 @@ fn run_game(
         stderr,
         mut pump,
     } = log_sink(&log, args.log_max)?;
-    let mut cmd = std::process::Command::new(&args.command[0]);
-    cmd.args(&args.command[1..])
-        .stdin(std::process::Stdio::null())
+    let monitor = process::Monitor::new(session)?;
+    let mut cmd = monitor.command(&args.command)?;
+    cmd.stdin(std::process::Stdio::null())
         .stdout(stdout)
         .stderr(stderr);
     let session_env = bevy_agent_harness::harness::session::SESSION_ENV;
@@ -979,7 +989,7 @@ fn run_game(
         if let Ok(status) = poll.status() {
             let pid = status["process"]["pid"].as_u64();
             if pid.is_some_and(|pid| !started_by(pid, leader)) {
-                force_kill(leader, true);
+                kill_startup_group(leader);
                 bail!(
                     "another game ({}) answered at {} instead of the one just started",
                     describe_process(&status),
@@ -989,6 +999,7 @@ fn run_game(
             break status;
         }
         if let Some(exit) = child.try_wait()? {
+            let exit = monitor.startup_exit(exit);
             return Err(fail(format!(
                 "`{}` exited ({exit}) before the game answered at {}",
                 args.command.join(" "),
@@ -996,7 +1007,7 @@ fn run_game(
             )));
         }
         if started.elapsed().as_secs_f64() >= args.ready_timeout {
-            force_kill(leader, true);
+            kill_startup_group(leader);
             let _ = child.kill();
             return Err(fail(format!(
                 "the game did not answer at {} within {}s; it was killed. Does it add \
@@ -1008,13 +1019,14 @@ fn run_game(
         std::thread::sleep(Duration::from_millis(200));
     };
 
+    if let Err(e) = monitor.register(client.url(), session, &log, &status) {
+        kill_startup_group(leader);
+        return Err(e.context("tracking the launch"));
+    }
     if args.headless && status["headless"] != true {
-        if session.is_some() {
-            let _ = client.call("harness.exit", None);
-        } else {
-            stop_game(client)?;
+        if process::stop(client, session, Duration::from_secs(30)).is_err() {
+            kill_startup_group(leader);
         }
-        force_kill(leader, true);
         bail!(
             "the game started in a normal window although --headless was requested, so it was \
              stopped. Wrap its plugin group: `bevy_agent_harness::agent_plugins(DefaultPlugins)`"
@@ -1338,6 +1350,50 @@ impl Reply {
     }
 }
 
+impl RecordCmd {
+    fn execute(self, client: &BrpClient, timeout: Duration) -> Result<Value> {
+        match self {
+            Self::Start {
+                quality,
+                out: path,
+                fps,
+                max_seconds,
+                cursor,
+                camera,
+                window,
+            } => {
+                let path = path.unwrap_or_else(|| PathBuf::from("demo.mp4"));
+                let abs = std::env::current_dir()?.join(&path);
+                let mut params = json!({ "path": abs, "quality": quality });
+                if let Some(fps) = fps {
+                    params["fps"] = json!(fps);
+                }
+                if let Some(max) = max_seconds {
+                    params["max_seconds"] = json!(max);
+                }
+                if cursor {
+                    params["cursor"] = json!(true);
+                }
+                if let Some(c) = camera {
+                    params["camera"] = json!(entity_bits(client, &c)?);
+                }
+                if let Some(w) = window {
+                    params["window"] = json!(entity_bits(client, &w)?);
+                }
+                let r = client.record_start(params)?;
+                if quality == Quality::High && r["quality"] != "high" {
+                    let _ = client.call("harness.record.stop", None);
+                    bail!(
+                        "the game did not confirm high quality; requested recording stop. Rebuild with the updated harness"
+                    );
+                }
+                Ok(r)
+            }
+            Self::Stop { .. } => client.record_stop(timeout),
+        }
+    }
+}
+
 impl Action {
     fn execute(self, client: &BrpClient, timeout: Duration) -> Result<Reply> {
         Ok(match self {
@@ -1355,7 +1411,16 @@ impl Action {
                 if let Some(w) = window {
                     params["window"] = json!(entity_bits(client, &w)?);
                 }
-                Reply::Screenshot(client.screenshot(params, timeout)?)
+                let shot = client.screenshot(params, timeout)?;
+                if let Some(n) = shot["pipelines_pending_at_request"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                {
+                    eprintln!(
+                        "warning: {n} pipelines were pending at capture request. Check `diagnostics` and wait for game readiness if the image looks incomplete."
+                    );
+                }
+                Reply::Screenshot(shot)
             }
             Action::Key {
                 keys,
@@ -1477,6 +1542,9 @@ impl Action {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Cmd::Supervise { receipt, command } = &cli.cmd {
+        return process::supervise(receipt, command);
+    }
     #[cfg(unix)]
     if let Cmd::LogPump { file, max } = &cli.cmd {
         return Ok(bevy_agent_harness::log_cap::pump(
@@ -1485,7 +1553,13 @@ fn run(cli: Cli) -> Result<()> {
             *max,
         )?);
     }
-    let mut timeout = Duration::try_from_secs_f64(cli.timeout).context("invalid --timeout")?;
+    let default_timeout = if matches!(cli.cmd, Cmd::Record(RecordCmd::Stop { .. })) {
+        120.0
+    } else {
+        30.0
+    };
+    let mut timeout = Duration::try_from_secs_f64(cli.timeout.unwrap_or(default_timeout))
+        .context("invalid --timeout")?;
     let out = Out {
         json: cli.json,
         short: cli.short,
@@ -1533,53 +1607,100 @@ fn run(cli: Cli) -> Result<()> {
         None => BrpClient::new(cli.url.as_deref().unwrap_or(DEFAULT_URL)),
     };
 
+    let mut preflight = None;
     // Verifying against a process that predates the latest build is the easiest way
     // to "confirm" a change that is not running, so say so on every command.
     if !matches!(cli.cmd, Cmd::Skill(_) | Cmd::Stop | Cmd::Share { .. }) {
         // A slow server must not add a second, independent ten-second
         // status timeout ahead of a conditional wait.
-        let condition = matches!(cli.cmd, Cmd::Action(Action::Wait { until: Some(_), .. }));
+        let bounded = matches!(
+            cli.cmd,
+            Cmd::Action(_) | Cmd::Record(_) | Cmd::Diagnostics | Cmd::Status
+        );
         let started = std::time::Instant::now();
-        if condition {
+        if bounded {
             client.timeout = timeout;
         }
-        let status = if let Some(s) = &session {
-            Some(s.live(&client)?.with_context(|| format!(
+        preflight = if let Some(s) = &session {
+            Some(s.live(&client).map_err(|e| diagnostics::on_error(e, &client, &Value::Null))?.with_context(|| format!(
                 "no matching isolated game at {} (stopped or stale session); use `run --isolated` to launch again. Last log: {}",
                 client.url(), s.log.display()
             ))?)
         } else {
             client.status().ok()
         };
-        if condition {
+        if bounded {
             timeout = timeout.saturating_sub(started.elapsed());
+            client.timeout = timeout;
         }
-        if status.is_some_and(|s| s["process"]["stale"] == true) {
+        if preflight
+            .as_ref()
+            .is_some_and(|s| s["process"]["stale"] == true)
+        {
             eprintln!("warning: {STALE_WARNING}");
         }
     }
 
-    match cli.cmd {
-        Cmd::Run { .. } => unreachable!(),
+    dispatch(
+        cli.cmd,
+        out,
+        timeout,
+        &client,
+        session.as_ref(),
+        preflight.as_ref(),
+    )
+    .map_err(|e| {
+        let before = preflight
+            .as_ref()
+            .map_or(&Value::Null, |s| &s["diagnostics"]);
+        diagnostics::on_error(e, &client, before)
+    })
+}
+
+fn dispatch(
+    cmd: Cmd,
+    out: Out,
+    timeout: Duration,
+    client: &BrpClient,
+    session: Option<&session::Session>,
+    preflight: Option<&Value>,
+) -> Result<()> {
+    match cmd {
+        Cmd::Run { .. } | Cmd::Supervise { .. } => unreachable!(),
         Cmd::LogPump { .. } => bail!("log-pump is only available on Unix"),
         Cmd::Stop => {
-            let stopped = if let Some(session) = session {
-                session
-                    .live(&client)?
-                    .map(|status| session::stop(&session, &status))
-                    .transpose()?
+            let result =
+                process::stop(client, session, timeout).context("shutdown outcome unknown")?;
+            if let Err(e) = process::require_clean(&result) {
+                return Err(e.context(process::StopReport(result)));
+            }
+            if out.json {
+                out.value(result);
+            } else if let Some(what) = result["stopped"].as_str() {
+                println!("clean exit: {what}");
+                if let Some(path) = result["drain"]["recording"]["path"].as_str() {
+                    println!("saved {path}");
+                }
             } else {
-                stop_game(&client)?
+                println!("no game is running at {}", client.url());
+            }
+        }
+        Cmd::Diagnostics => {
+            let d = match preflight.and_then(|s| s.get("diagnostics")) {
+                Some(d) => d.clone(),
+                None => client.diagnostics()?,
             };
-            match stopped {
-                Some(what) if out.json => out.value(json!({ "stopped": what })),
-                Some(what) => println!("stopped {what}"),
-                None if out.json => out.value(json!({ "stopped": null })),
-                None => println!("no game is running at {}", client.url()),
+            if out.json {
+                out.value(d);
+            } else {
+                println!("{}", diagnostics::summary(&d));
             }
         }
         Cmd::Status => {
-            let s = client.status()?;
+            let s = match preflight {
+                Some(s) => s.clone(),
+                None => client.status()?,
+            };
             if out.json {
                 out.value(s);
             } else {
@@ -1626,7 +1747,7 @@ fn run(cli: Cli) -> Result<()> {
             components,
             all,
         } => {
-            let e = entity_bits(&client, &entity)?;
+            let e = entity_bits(client, &entity)?;
             let mut hidden = 0;
             let v = if components.is_empty() {
                 let mut map = client.get_all_components(e)?;
@@ -1688,7 +1809,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Spawn { components } => {
-            let map = resolve_map(&client, parse_json_object(&components)?)?;
+            let map = resolve_map(client, parse_json_object(&components)?)?;
             let e = client.spawn(map)?;
             if out.json {
                 out.value(json!({ "entity": e }));
@@ -1697,18 +1818,18 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Insert { entity, components } => {
-            let map = resolve_map(&client, parse_json_object(&components)?)?;
-            client.insert(entity_bits(&client, &entity)?, map)?;
+            let map = resolve_map(client, parse_json_object(&components)?)?;
+            client.insert(entity_bits(client, &entity)?, map)?;
             ok(&out);
         }
         Cmd::Remove { entity, components } => {
             let comps = client.resolve_components(&components)?;
-            client.remove(entity_bits(&client, &entity)?, &comps)?;
+            client.remove(entity_bits(client, &entity)?, &comps)?;
             ok(&out);
         }
         Cmd::Despawn { entities } => {
             for e in entities {
-                client.despawn(entity_bits(&client, &e)?)?;
+                client.despawn(entity_bits(client, &e)?)?;
             }
             ok(&out);
         }
@@ -1720,7 +1841,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let comp = client.resolve_component(&component)?;
             client.mutate(
-                entity_bits(&client, &entity)?,
+                entity_bits(client, &entity)?,
                 &comp,
                 &path,
                 parse_json(&value)?,
@@ -1730,11 +1851,11 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Reparent { entities, parent } => {
             let ids = entities
                 .iter()
-                .map(|e| entity_bits(&client, e))
+                .map(|e| entity_bits(client, e))
                 .collect::<Result<Vec<_>>>()?;
             let parent = parent
                 .as_deref()
-                .map(|p| entity_bits(&client, p))
+                .map(|p| entity_bits(client, p))
                 .transpose()?;
             client.reparent(&ids, parent)?;
             ok(&out);
@@ -1813,41 +1934,17 @@ fn run(cli: Cli) -> Result<()> {
                 out.value(client.schema(params)?);
             }
         }
-        Cmd::Record(RecordCmd::Start {
-            out: path,
-            fps,
-            max_seconds,
-            cursor,
-            camera,
-            window,
-        }) => {
-            let path = path.unwrap_or_else(|| PathBuf::from("demo.mp4"));
-            let abs = std::env::current_dir()?.join(&path);
-            let mut params = json!({ "path": abs });
-            if let Some(fps) = fps {
-                params["fps"] = json!(fps);
-            }
-            if let Some(max) = max_seconds {
-                params["max_seconds"] = json!(max);
-            }
-            if cursor {
-                params["cursor"] = json!(true);
-            }
-            if let Some(c) = camera {
-                params["camera"] = json!(entity_bits(&client, &c)?);
-            }
-            if let Some(w) = window {
-                params["window"] = json!(entity_bits(&client, &w)?);
-            }
-            let r = client.record_start(params)?;
+        Cmd::Record(cmd @ RecordCmd::Start { .. }) => {
+            let r = cmd.execute(client, timeout)?;
             if out.json {
                 out.value(r);
             } else {
                 let paused = client.status()?["paused"].as_bool().unwrap_or(false);
                 println!(
-                    "recording to {} at {} fps{}",
+                    "recording to {} at {} fps ({} quality){}",
                     r["path"].as_str().unwrap_or(""),
                     r["fps"],
+                    r["quality"].as_str().unwrap_or("normal"),
                     if paused {
                         " (game is paused: `step` adds frames)"
                     } else {
@@ -1857,7 +1954,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Record(RecordCmd::Stop { share, share_args }) => {
-            let mut r = client.record_stop(timeout.max(Duration::from_secs(120)))?;
+            let mut r = client.record_stop(timeout)?;
             let shared = match (share, r["path"].as_str()) {
                 (true, Some(path)) => Some(share_file(std::path::Path::new(path), &share_args)),
                 _ => None,
@@ -1978,12 +2075,12 @@ fn run(cli: Cli) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
-        Cmd::Action(action) => action.execute(&client, timeout)?.print(&out),
+        Cmd::Action(action) => action.execute(client, timeout)?.print(&out),
         Cmd::Batch { commands } => {
-            scenario::run(&client, &out, timeout, scenario::batch(commands)?)?
+            scenario::run(client, &out, timeout, scenario::batch(commands)?)?
         }
         Cmd::Scenario(ScenarioCmd::Run { file }) => {
-            scenario::run(&client, &out, timeout, scenario::read(&file)?)?
+            scenario::run(client, &out, timeout, scenario::read(&file)?)?
         }
         Cmd::Call { method, params } => {
             let params = params.as_deref().map(parse_json).transpose()?;
@@ -2001,7 +2098,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Watch { entity, components } => {
-            let e = entity_bits(&client, &entity)?;
+            let e = entity_bits(client, &entity)?;
             let comps = if components.is_empty() {
                 client.list_components(Some(e))?
             } else {
@@ -2061,7 +2158,7 @@ fn run(cli: Cli) -> Result<()> {
                 let event = client.resolve_event(&event)?;
                 let entity = entity
                     .as_deref()
-                    .map(|e| entity_bits(&client, e))
+                    .map(|e| entity_bits(client, e))
                     .transpose()?;
                 let r = client.recorded_events(&event, entity)?;
                 let started = r["recording_started"].as_bool().unwrap_or(false);
@@ -2103,7 +2200,7 @@ fn run(cli: Cli) -> Result<()> {
                 let event = client.resolve_event(&event)?;
                 let entity = entity
                     .as_deref()
-                    .map(|e| entity_bits(&client, e))
+                    .map(|e| entity_bits(client, e))
                     .transpose()?;
                 let mut seen = 0;
                 client.watch(
@@ -2467,7 +2564,7 @@ fn print_status(s: &Value) {
         .map(|f| format!("{f:.1}"))
         .unwrap_or("-".into());
     println!(
-        "frame {}  fps {}  elapsed {:.3}s  delta {:.4}s  speed {}x  {}{}",
+        "frame {}  clock fps {}  elapsed {:.3}s  delta {:.4}s  speed {}x  {}{}",
         s["frame"],
         fps,
         s["elapsed"].as_f64().unwrap_or(0.0),
@@ -2484,6 +2581,9 @@ fn print_status(s: &Value) {
             .map(|n| format!(" (stepping {n})"))
             .unwrap_or_default()
     );
+    if s["diagnostics"].is_object() {
+        println!("{}", diagnostics::summary(&s["diagnostics"]));
+    }
     println!("entities {}", s["entities"]);
     if s["process"].is_object() {
         println!(

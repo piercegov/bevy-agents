@@ -46,13 +46,21 @@ fn records_one_video_frame_per_game_frame() {
     let mut app = TestApp::with_rendering(200, 101);
     app.add_plugins(scene);
     app.advance(3);
-    app.start_recording(&path);
-    app.advance(60);
+    use bevy_agent_harness::harness::record::{Quality, RecordOptions};
+    app.start_recording_with(RecordOptions::new(&path).quality(Quality::High));
+    let start = app.frame();
+    // The in-process screenshot and recording need the same target this
+    // update. Both observers must receive the pixels.
+    let image = app.screenshot();
+    assert_eq!(image.dimensions(), (200, 101));
+    app.advance(60u32.saturating_sub(app.frame() - start));
+    let expected = app.frame() - start;
     let info = app.stop_recording();
 
-    // One video frame per 1/60 s game frame: exactly one second of video.
-    assert_eq!(info["frames"], 60, "{info}");
-    assert_eq!(info["seconds"], 1.0, "{info}");
+    // One video frame per 1/60 s frame, including screenshot readback.
+    assert_eq!(info["quality"], "high");
+    assert_eq!(info["frames"], expected, "{info}");
+    assert_eq!(info["seconds"], expected as f64 / 60.0, "{info}");
     assert_eq!(info["width"], 200);
     assert_eq!(info["height"], 101);
     assert!(info["bytes"].as_u64().unwrap() > 500, "{info}");
@@ -84,6 +92,7 @@ fn cursor_overlay_is_drawn_on_the_video_only() {
     );
     app.advance(5);
     let info = app.stop_recording();
+    assert_eq!(info["quality"], "normal");
     assert_eq!(info["frames"], 5, "{info}");
 
     // The game's own picture has no cursor in it.

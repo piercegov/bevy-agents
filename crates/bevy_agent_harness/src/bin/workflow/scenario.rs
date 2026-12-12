@@ -10,8 +10,8 @@ use clap::Parser;
 use serde_json::{Value, json};
 
 use super::{
-    Action, Cmd, Out, ResourceCmd, condition::Observation, parse_json, parse_json_object,
-    resolve_entity, resolve_map,
+    Action, Cmd, Out, RecordCmd, ResourceCmd, condition::Observation, parse_json,
+    parse_json_object, resolve_entity, resolve_map,
 };
 
 pub(super) fn read(file: &Path) -> Result<Vec<String>> {
@@ -59,12 +59,16 @@ impl Line {
                 | Action::Click { no_wait: true, .. }
                 | Action::Step { no_wait: true, .. },
             ) => bail!("--no-wait is incompatible with ordered execution"),
+            Cmd::Record(RecordCmd::Stop { share: true, .. }) => {
+                bail!("run share separately after the scenario")
+            }
             Cmd::Action(_)
+            | Cmd::Record(_)
             | Cmd::Mutate { .. }
             | Cmd::Insert { .. }
             | Cmd::Resource(ResourceCmd::Set { .. } | ResourceCmd::Mutate { .. }) => Ok(line),
             _ => bail!(
-                "expected mutate, insert, resource set/mutate, wait, pause, resume, speed, step, key, click, mouse or screenshot"
+                "expected mutate, insert, resource set/mutate, wait, pause, resume, speed, step, key, click, mouse, screenshot or record"
             ),
         }
     }
@@ -87,12 +91,17 @@ pub(super) fn failure(error: &anyhow::Error) -> Value {
         .downcast_ref::<Observation>()
         .map(|o| o.0.clone())
         .unwrap_or_else(|| json!({}));
+    if let Some(d) = error.downcast_ref::<super::diagnostics::Evidence>() {
+        result["diagnostics"] = d.snapshot.clone();
+        result["diagnostics_fresh"] = json!(d.fresh);
+        result["hint"] = json!(d.hint);
+    }
     if let Some(step) = error.downcast_ref::<FailedStep>() {
         result["step"] = json!(step.number);
         result["command"] = json!(step.command);
     }
     result["ok"] = json!(false);
-    result["error"] = json!(format!("{error:#}"));
+    result["error"] = json!(super::diagnostics::error_text(error));
     result
 }
 
@@ -154,7 +163,7 @@ pub(super) fn run(
     let mut results = Vec::new();
     let mut lines = lines.into_iter().enumerate().peekable();
     while let Some((i, line)) = lines.next() {
-        let (end, value) = if let Cmd::Action(action) = line.cmd {
+        let (end, value) = if matches!(line.cmd, Cmd::Action(_) | Cmd::Record(_)) {
             let limit = line
                 .timeout
                 .map(Duration::try_from_secs_f64)
@@ -162,12 +171,19 @@ pub(super) fn run(
                 .context("invalid --timeout")
                 .with_context(|| failed(i))?
                 .unwrap_or(timeout);
-            let reply = action.execute(client, limit).with_context(|| failed(i))?;
-            (i, reply.value())
+            let value = match line.cmd {
+                Cmd::Action(action) => action.execute(client, limit).map(|r| r.value()),
+                Cmd::Record(record) => record.execute(client, limit),
+                _ => unreachable!(),
+            }
+            .with_context(|| failed(i))?;
+            (i, value)
         } else {
             let mut names = None;
             let mut edits = vec![edit(client, line.cmd, &mut names).with_context(|| failed(i))?];
-            while let Some((j, line)) = lines.next_if(|(_, l)| !matches!(l.cmd, Cmd::Action(_))) {
+            while let Some((j, line)) =
+                lines.next_if(|(_, l)| !matches!(l.cmd, Cmd::Action(_) | Cmd::Record(_)))
+            {
                 edits.push(edit(client, line.cmd, &mut names).with_context(|| failed(j))?);
             }
             let end = i + edits.len() - 1;
@@ -232,7 +248,11 @@ mod tests {
 
     #[test]
     fn invalid_line_prevents_execution_and_reports_its_position() {
+        Line::parse_command("record start -o demo.mp4 --quality high --cursor").unwrap();
+        Line::parse_command("record stop").unwrap();
         for invalid in [
+            "record stop --share",
+            "record start --quality ultra",
             "stop",
             "run -- foo",
             "key d --no-wait",

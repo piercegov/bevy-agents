@@ -108,6 +108,7 @@ fn cli_waits_for_game_state_and_stops_before_the_next_group_on_timeout() {
             .add_plugins((
                 RemotePlugin::default()
                     .with_method_main("harness.status", harness::status)
+                    .with_method_main("harness.diagnostics", harness::diagnostics::get)
                     .with_method_main("harness.batch", batch::apply),
                 RemoteHttpPlugin::default().with_port(port),
             ));
@@ -152,6 +153,9 @@ fn cli_waits_for_game_state_and_stops_before_the_next_group_on_timeout() {
         assert_eq!(failure["step"], 2, "{failure}");
         assert_eq!(failure["last"], -1.0);
         assert_eq!(failure["matched"], false);
+        assert_eq!(failure["diagnostics_fresh"], true, "{failure}");
+        assert!(failure["diagnostics"]["render"].is_null());
+        assert!(failure["diagnostics"]["wall"]["frame_ms"].is_number());
         assert!(failure["error"].as_str().unwrap().contains("timed out"));
     });
     while !cli.is_finished() {

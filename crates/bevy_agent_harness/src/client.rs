@@ -135,10 +135,10 @@ impl BrpClient {
                     let text = r.into_string().unwrap_or_default();
                     anyhow!("HTTP {code} from {}: {text}", self.url)
                 }
-                ureq::Error::Transport(t) => anyhow!(
-                    "could not reach {} ({t}). Is the game running with AgentHarnessPlugin?",
+                ureq::Error::Transport(t) => anyhow::Error::new(t).context(format!(
+                    "could not reach {}. Is the game running with AgentHarnessPlugin?",
                     self.url
-                ),
+                )),
             })?;
         let parsed: RpcResponse = resp.into_json().context("parsing BRP response")?;
         Ok(parsed.into_result()?)
@@ -558,23 +558,32 @@ impl BrpClient {
         self.call("harness.status", None)
     }
 
+    /// Wall-clock frame timings, render pipeline and capture progress.
+    pub fn diagnostics(&self) -> Result<Value> {
+        self.call("harness.diagnostics", None)
+    }
+
     /// Take a screenshot; blocks until the image is ready. Returns the
     /// `harness.screenshot.result` payload (`path` or `png_base64`).
     pub fn screenshot(&self, params: Value, timeout: Duration) -> Result<Value> {
-        let id = self.call("harness.screenshot", Some(params))?;
+        let started = std::time::Instant::now();
+        let id = self
+            .with_timeout(timeout)
+            .call("harness.screenshot", Some(params))?;
         let id = id["id"]
             .as_u64()
             .ok_or_else(|| anyhow!("bad screenshot id"))?;
         self.watch_first(
             "harness.screenshot.result+watch",
             Some(json!({ "id": id })),
-            timeout,
+            timeout.saturating_sub(started.elapsed()),
         )
+        .with_context(|| format!("waiting for screenshot #{id} readback"))
     }
 
     /// Start recording a video on the game's machine. `params`: `path`
     /// (mp4, mov, mkv, webm or gif) and optionally `fps`, `max_seconds`,
-    /// `camera`, `window`.
+    /// `quality` (normal/high), `cursor`, `camera`, `window`.
     pub fn record_start(&self, params: Value) -> Result<Value> {
         self.call("harness.record.start", Some(params))
     }
@@ -582,8 +591,14 @@ impl BrpClient {
     /// Stop recording and block until the file is finished. Returns `path`,
     /// `width`, `height`, `fps`, `frames`, `seconds` and `bytes`.
     pub fn record_stop(&self, timeout: Duration) -> Result<Value> {
-        self.call("harness.record.stop", None)?;
-        self.watch_first("harness.record.result+watch", None, timeout)
+        let started = std::time::Instant::now();
+        self.with_timeout(timeout)
+            .call("harness.record.stop", None)?;
+        self.watch_first(
+            "harness.record.result+watch",
+            None,
+            timeout.saturating_sub(started.elapsed()),
+        )
     }
 
     /// Screenshot as raw PNG bytes (never touches the game's filesystem).

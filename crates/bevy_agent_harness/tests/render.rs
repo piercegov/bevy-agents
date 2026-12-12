@@ -2,6 +2,7 @@
 //! (Vulkan/Metal/DX12, or lavapipe/SwiftShader in CI).
 
 use bevy::prelude::*;
+use bevy::render::view::screenshot::Screenshot;
 use bevy_agent_harness::testing::{GoldenOptions, TestApp};
 
 fn scene(app: &mut App) {
@@ -20,7 +21,45 @@ fn renders_a_red_square_on_blue() {
     let mut app = TestApp::with_rendering(200, 100);
     app.add_plugins(scene);
     app.advance(3);
+    let timeout = app
+        .screenshot_with_timeout(std::time::Duration::ZERO)
+        .unwrap_err();
+    assert!(
+        timeout.contains("queued") && timeout.contains("pipelines"),
+        "{timeout}"
+    );
+    // Hold the first request out of extraction beyond the old 60-frame
+    // cutoff, then let Bevy perform the real GPU readback and callback.
+    let before = app.frame();
+    app.with_app(|app| {
+        let mut held = None;
+        let mut remaining = 61;
+        app.add_systems(
+            First,
+            move |mut commands: Commands, shots: Query<(Entity, &Screenshot)>| {
+                if remaining == 0 {
+                    return;
+                }
+                if let Some((entity, shot)) = shots.iter().next() {
+                    held = Some((entity, Screenshot(shot.0.clone())));
+                    commands.entity(entity).remove::<Screenshot>();
+                }
+                remaining -= 1;
+                if remaining == 0
+                    && let Some((entity, shot)) = held.take()
+                {
+                    commands.entity(entity).insert(shot);
+                }
+            },
+        );
+    });
     let img = app.screenshot();
+    assert!(app.frame() - before > 60);
+    let d = app.diagnostics();
+    assert!(d["render"]["completed"].as_u64().unwrap() >= 3);
+    assert_eq!(d["render"]["pipelines"]["failed"], 0);
+    assert!(d["render"]["gpu_ms"].is_null());
+    assert!(d["wall"]["frame_ms"].is_number());
     assert_eq!(img.dimensions(), (200, 100));
     let center = img.get_pixel(100, 50);
     let corner = img.get_pixel(2, 2);

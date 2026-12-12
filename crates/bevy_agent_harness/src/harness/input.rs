@@ -302,6 +302,13 @@ impl Drag {
 }
 
 pub(crate) fn plugin(app: &mut App) {
+    // MinimalPlugins has neither InputPlugin nor WindowPlugin. Keep status,
+    // diagnostics and shutdown usable there too. Registration is idempotent.
+    app.add_message::<KeyboardInput>()
+        .add_message::<MouseButtonInput>()
+        .add_message::<CursorMoved>()
+        .add_message::<MouseMotion>()
+        .add_message::<MouseWheel>();
     // In `First`, ahead of picking's input pass (which runs there) and of
     // `InputSystems` in `PreUpdate`, so both see an action in the frame it is delivered.
     app.init_resource::<InputQueue>().add_systems(
@@ -314,10 +321,12 @@ fn deliver_inputs(
     mut queue: ResMut<InputQueue>,
     mut windows: Query<(Entity, &mut Window, Option<&PrimaryWindow>)>,
     mut keys: MessageWriter<KeyboardInput>,
-    mut buttons: MessageWriter<MouseButtonInput>,
-    mut cursor: MessageWriter<CursorMoved>,
-    mut motion: MessageWriter<MouseMotion>,
-    mut wheel: MessageWriter<MouseWheel>,
+    (mut buttons, mut cursor, mut motion, mut wheel): (
+        MessageWriter<MouseButtonInput>,
+        MessageWriter<CursorMoved>,
+        MessageWriter<MouseMotion>,
+        MessageWriter<MouseWheel>,
+    ),
     // winit also reports every input through this combined stream, and some
     // consumers (bevy_picking, and so UI clicks) read only that.
     mut window_events: Option<ResMut<Messages<WindowEvent>>>,

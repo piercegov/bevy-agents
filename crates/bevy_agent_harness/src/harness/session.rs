@@ -6,6 +6,8 @@ use bevy::prelude::*;
 use bevy::remote::{RemoteMethods, http::HostPort};
 use bevy::render::RenderApp;
 
+/// Correlates a live game and its launcher. Does not select a port.
+pub const LAUNCH_ENV: &str = "BEVY_AGENT_LAUNCH";
 pub const SESSION_ENV: &str = "BEVY_AGENT_SESSION";
 
 pub(super) fn configured() -> Option<(u16, Uuid)> {

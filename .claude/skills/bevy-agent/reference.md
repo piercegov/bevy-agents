@@ -10,10 +10,11 @@ the raw protocol does not.
 
 | method | params | result |
 |---|---|---|
-| `harness.status` | none | `{ frame, fps, elapsed, real_elapsed, delta, paused, speed, stepping, entities, windows: [{entity, primary, width, height, physical_width, physical_height, scale_factor, cursor, focused}], cameras: [{entity, name, active, order, target, size}], process: {pid, exe, uptime, stale}, headless, log_capture }`. `stale` is true when the executable on disk is newer than the running process |
+| `harness.status` | none | `{ frame, fps, elapsed, real_elapsed, delta, paused, speed, stepping, entities, windows: [{entity, primary, width, height, physical_width, physical_height, scale_factor, cursor, focused}], cameras: [{entity, name, active, order, target, size}], process: {pid, exe, uptime, stale, launch_id}, headless, log_capture, recording, diagnostics }`. `stale` is true when the executable on disk is newer than the running process |
+| `harness.diagnostics` | none | `{ frame, paused, wall, simulation_ms, render, screenshots, recording, shutting_down }` |
 | `harness.entity_tree` | `{ components?: true }` | `[{ entity, name, parent, components? }]` for every entity in one frame (`ls` uses it; a batch of `world.list_components` costs a frame per entity) |
 | `harness.batch` | `{ edits: [{ method, params }, ...] }` | `{ frame, applied }` for one frame of ordered edits. On error, `error.data` has zero-based `index` and `applied` |
-| `harness.exit` | none | `null`; the app exits cleanly after the current frame |
+| `harness.exit` | none | `null` acknowledges a request. Readbacks, recording and pipelines drain across updates before the final render wait. Only the launch monitor can confirm process exit |
 | `harness.input.key` | `{ key?: KeyCode, keys?: [KeyCode], state?: "tap"\|"press"\|"release", hold_frames?: 1, delay?: 0 }` | `{ queued, horizon_frames }` |
 | `harness.input.mouse` | `{ button?: "Left", state?: "tap"\|"press"\|"release", position?: [x, y], hold_frames?, delay? }` | `{ queued, horizon_frames }` |
 | `harness.input.cursor` | `{ position?: [x, y], delta?: [dx, dy], delay? }` | `{ queued, horizon_frames }` |
@@ -30,10 +31,10 @@ the raw protocol does not.
 | `harness.time` | `{ speed?: f64, paused?: bool }` | status |
 | `harness.wait_frame+watch` | `{ until_frame: u32 }` | status, once `frame >= until_frame` |
 | `harness.screenshot` | `{ path?: string, camera?: entity, window?: entity }` | `{ id }` |
-| `harness.screenshot.result+watch` | `{ id }` | `{ path, width, height }` or `{ png_base64, width, height }` |
-| `harness.record.start` | `{ path: string, fps?: 60, max_seconds?: 120, cursor?: false, camera?: entity, window?: entity }` | `{ path, fps, frames, seconds }` |
+| `harness.screenshot.result+watch` | `{ id }` | `{ path, width, height, pipelines_pending_at_request }` or the same with `png_base64` in place of `path` |
+| `harness.record.start` | `{ path: string, fps?: 60, max_seconds?: 120, cursor?: false, quality?: "normal"\|"high", camera?: entity, window?: entity }` | `{ path, quality, fps, frames, seconds }` |
 | `harness.record.stop` | – | progress of the recording it stopped, or null |
-| `harness.record.result+watch` | – | `{ path, width, height, fps, frames, seconds, bytes }` once the file is finished |
+| `harness.record.result+watch` | – | `{ path, quality, width, height, fps, frames, seconds, bytes }` once the file is finished |
 
 `harness.batch` accepts `world.mutate_components`, `world.insert_components`,
 `world.mutate_resources` and `world.insert_resources` with the usual fully qualified
@@ -41,6 +42,16 @@ BRP params. It runs in one exclusive world access. An ordinary JSON-RPC batch ca
 multiple frames. A failed edit stops the group and earlier edits remain applied.
 The CLI groups adjacent edits and numbers scenario steps starting at **1**.
 `wait --until` uses `world.list_resources` and samples `world.get_resources` in the CLI.
+
+The diagnostics snapshot is also in status. `wall` has `frame_ms`, `smoothed_ms`
+and `main_ms`. `render` has `completed`, `age_ms`, CPU `schedule_ms`, `gpu_ms`
+(null without a measurement) and `pipelines` with `total`, `pending`, `queued`,
+`compiling`, `waiting_for_shader`, `failed`, `pending_examples` and `failures`.
+`render` is null without a renderer. `screenshots` has `requested`, `pending`,
+`failed`, `in_flight` (up to eight IDs with ages and stages) and `last`.
+Recording diagnostics include `state`, `captures`, `pending_readbacks`,
+`frames_written`, `finalizing_ms` and `error`. The high preset is for H.264 only.
+`BEVY_AGENT_FFMPEG` selects the encoder executable.
 
 Timing notes:
 

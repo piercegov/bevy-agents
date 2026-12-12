@@ -61,6 +61,7 @@ bevy-agent run --headless --size 1280x720 -- cargo run     no window, fixed size
 bevy-agent run --restart -- cargo run   stop the running game first (do this after a rebuild)
 bevy-agent stop                         stop the selected game
 bevy-agent status                       frame, fps, time, pause state, windows, cameras, pid/binary
+bevy-agent diagnostics --json           wall timings, pipelines, screenshots and video readbacks
 bevy-agent ls --short                   entity tree with names and components
 bevy-agent get @Player                  all components of the entity named "Player"
 bevy-agent get 424v0 Transform Health   specific components (short names resolve automatically)
@@ -73,6 +74,7 @@ bevy-agent mouse drag 900 250 400 450 --button right --frames 60    smooth drag 
 bevy-agent mouse move 400 300 --frames 30    glide the cursor instead of jumping
 bevy-agent screenshot -o shot.png       captured by the game's renderer, saved as PNG
 bevy-agent record start -o demo.mp4     record a video (needs ffmpeg); `record stop` finishes the file
+bevy-agent record start --quality high  H.264 slow preset, CRF 17, yuv420p
 bevy-agent record start --cursor        ...with a mouse cursor and click ripples drawn onto the video
 bevy-agent record stop --share          ...and print a link that plays it in a browser
 bevy-agent share demo.mp4               serve a video or screenshot on localhost (`--bind` to widen)
@@ -171,6 +173,69 @@ and reflection errors fail with a diagnostic. `--json` reports `matched`, `condi
 `elapsed_ms` and the last observed value (`last`) when available. Failure exits nonzero.
 Use `wait 30` for rendered frames and `step 30` for controlled game time.
 
+#### Diagnose slow frames and captures
+
+Run `bevy-agent diagnostics` or `bevy-agent diagnostics --json` twice to see progress.
+`status --json` includes the same snapshot under `diagnostics`. Update the game harness
+and CLI together. The following measurements are available without GPU profiling.
+
+- `wall.frame_ms` is the interval between starts of main updates, including pacing.
+  `wall.smoothed_ms` is its exponential moving average. `wall.main_ms` covers the
+  harness probes in First through Last. `render.schedule_ms` measures the render
+  schedule on the CPU. These scopes may overlap. Neither measures GPU execution.
+  `simulation_ms` uses virtual time. The existing status `fps` is based on Bevy
+  `Time<Real>`, which can be synthetic during stepping. Missing measurements and
+  `gpu_ms` are null. An app without a RenderApp reports `render: null`.
+- Compare `frame` with `render.completed` and `render.age_ms` (time since the last
+  measured render update). Check `render.pipelines` for queued, compiling and
+  waiting-for-shader counts, pending examples and terminal failures with labels and
+  messages. A quiet pipeline cache cannot tell you whether the level has loaded.
+- `screenshots.in_flight` lists IDs, age and stage for up to eight requests.
+  `awaiting_readback` means Bevy marked the screenshot as capturing and the
+  callback has yet to deliver the image. Check the camera target if that persists.
+  A successful screenshot can still show only the background during startup.
+  `pipelines_pending_at_request` reports the last available count when requested.
+  Use a game readiness condition for the view you expect.
+  `recording` shows pending readbacks, frames written to ffmpeg and finalization.
+  With zero outstanding readbacks and a slow finalize, check the encoder and disk.
+
+On timeout the CLI makes a diagnostic request with a separate 250 ms budget.
+Check `diagnostics_fresh` before interpreting the snapshot. A stalled main thread
+can also block BRP. In that case use the last sample and the output log from `run`.
+Condition observations and failing scenario steps remain in the JSON error.
+
+#### Verify shutdown
+
+`bevy-agent stop --json` asks the harness to stop accepting captures and finish
+pending screenshots and video, including a recording already finalizing. The app
+keeps updating for up to 15 seconds while these and pipeline jobs drain. The last
+render checks late pipeline work and waits for GPU submission completion with a
+three-second budget. These limits are cooperative. They cannot preempt a blocked
+driver call, game system or filesystem. The CLI has its own `--timeout` (30 seconds
+by default). It never sends a signal to a PID supplied by a file or server.
+
+A background parent started by `run` collects the OS status of the command.
+For exact game status launch the binary directly or use a wrapper that calls
+`exec`. The CLI reports the following `outcome` values.
+
+| Outcome | Meaning |
+|---|---|
+| `clean` | The game process returned zero, with no reported shutdown error |
+| `already_stopped` | No matching game or unreported launch remains |
+| `crashed` / `forced` | Signal termination, including SIGSEGV or SIGABRT for a crash and SIGKILL or SIGTERM for forced termination |
+| `failed` | The command returned a nonzero exit code |
+| `incomplete` | The process returned zero but the requested drain failed or its expected report was missing |
+| `unknown` | Exit could not be verified, for example on timeout, with an unmanaged server or when a separate wrapper returned zero |
+
+Only the first two outcomes succeed. JSON includes `ok`, and when available the
+command's `code`, `signal`, `status_source` (game or launcher), game and command
+PIDs, log path and `drain` report. Compare `drain.pipelines_pending_at_exit` with
+`drain.pipelines.pending` for work that settled during shutdown.
+If the game already crashed, the next stop reports the failure once. A timeout
+leaves the launch available for another check. A closed port alone proves no
+exit status. The drain reduces outstanding work at teardown but cannot guarantee
+driver safety.
+
 #### Batch edits and replay captures
 
 ```sh
@@ -201,12 +266,27 @@ quoting, without shell execution or expansion. Relative screenshot paths start a
 working directory. After resolving names, adjacent `mutate`, `insert`, `resource mutate` and
 `resource set` commands share one `harness.batch` request and one game frame. Other commands
 run in order and separate edit groups. Supported commands are `wait`, `pause`, `resume`,
-`step`, `speed`, `key`, `click`, `mouse` and `screenshot`. Blocking steps inherit the outer
+`step`, `speed`, `key`, `click`, `mouse`, `screenshot`, `record start` and `record stop`. Blocking steps inherit the outer
 `--timeout` unless overridden on the step. Use `--json` on the invocation for one report.
 
 An error stops execution and identifies the one-based step and command. Earlier edits
 remain applied, including successful edits in the same group. A failure can leave time
 paused or a key held. Release inputs and resume or restart before retrying.
+
+#### Record a high-quality clip
+
+```sh
+bevy-agent batch 'pause' 'record start --quality high -o walk.mp4' 'key --down d' 'step 60' 'key --up d' 'record stop' 'resume'
+```
+
+The same commands work in scenarios. Share the finished file separately. The normal
+H.264 preset uses CRF 20 and veryfast. High uses CRF 17 and slow. Both use yuv420p,
+pad odd dimensions and enable faststart for MP4, M4V and MOV. MKV also uses H.264.
+WebM (VP9) and GIF retain their existing settings and reject high. Set
+`BEVY_AGENT_FFMPEG` in the game's environment to select a custom executable.
+`record stop` waits up to 120 seconds by default as a standalone command.
+A missing frame or stalled encoder can fail the recording. Check the result
+before relying on a file.
 
 ### 3. Write tests
 
@@ -248,7 +328,12 @@ fn title_screen_looks_right() {
 - `screenshot()`, `save_screenshot(path)`, `assert_golden(name)`, `assert_golden_with(name, GoldenOptions)`.
   Missing golden files are created on first run; `UPDATE_GOLDEN=1` rewrites them; failures write
   `tests/golden/__failures__/<name>.actual.png` and `.diff.png`.
-- `start_recording_with(RecordOptions::new(path).cursor(true))` adds the mouse overlay.
+- `diagnostics()` returns the frame and render snapshot. `screenshot_with_timeout(Duration)`
+  returns a Result with progress on failure. The default `screenshot()` waits up to 30
+  wall seconds, checked between updates, and panics on failure.
+- `start_recording_with(RecordOptions::new(path).quality(Quality::High).cursor(true))`
+  selects high quality and the mouse overlay. Import both types from
+  `bevy_agent_harness::harness::record`.
 - `start_recording(path)`, `stop_recording()`: a video of the frames advanced in between
   (rendering tests only, needs `ffmpeg`).
 

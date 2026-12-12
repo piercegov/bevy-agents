@@ -153,7 +153,10 @@ impl TestAppBuilder {
         }
 
         app.insert_resource(TimeUpdateStrategy::ManualDuration(self.dt));
-        app.add_plugins(crate::harness::input::plugin);
+        app.add_plugins((
+            crate::harness::input::plugin,
+            crate::harness::diagnostics::plugin,
+        ));
         app.insert_resource(capture.buffer());
 
         let golden_dir = self.golden_dir.unwrap_or_else(|| {
@@ -622,34 +625,62 @@ impl TestApp {
         self.render.as_ref().map(|r| r.target.clone())
     }
 
+    /// The same wall-clock, simulation and render measurements as the live harness.
+    pub fn diagnostics(&self) -> serde_json::Value {
+        crate::harness::diagnostics::snapshot(self.app.world())
+    }
+
     /// Capture the offscreen target. Requires [`TestApp::with_rendering`].
     /// Advances a few frames while the GPU readback completes.
     pub fn screenshot(&mut self) -> image::RgbaImage {
+        self.screenshot_with_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Keep driving readback until the wall-clock deadline, checked between
+    /// complete updates. A timeout includes the last renderer measurements.
+    pub fn screenshot_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<image::RgbaImage, String> {
         let target = self
             .render
             .as_ref()
             .map(|r| r.target.clone())
-            .expect("screenshot() requires TestApp::with_rendering / builder().render(true)");
+            .ok_or("screenshot() requires TestApp::with_rendering / builder().render(true)")?;
         let _capture_scope = self.capture.enter();
         self.ensure_started();
         let slot: Arc<Mutex<Option<Image>>> = Arc::new(Mutex::new(None));
         let sink = slot.clone();
-        self.app
+        let entity = self
+            .app
             .world_mut()
             .spawn(bevy::render::view::screenshot::Screenshot::image(target))
             .observe(
                 move |captured: On<bevy::render::view::screenshot::ScreenshotCaptured>| {
                     *sink.lock().unwrap() = Some(captured.event().image.clone());
                 },
-            );
-        for _ in 0..60 {
+            )
+            .id();
+        let started = std::time::Instant::now();
+        let mut updates = 0u64;
+        while started.elapsed() < timeout {
             self.app.update();
+            updates += 1;
             if let Some(img) = slot.lock().unwrap().take() {
-                return crate::harness::screenshot::to_rgba(img)
-                    .expect("screenshot format conversion");
+                return crate::harness::screenshot::to_rgba(img);
             }
         }
-        panic!("screenshot was not captured within 60 frames");
+        let stage = crate::harness::screenshot::stage(self.app.world(), entity);
+        // A dispatched callback still needs a live entity when it returns.
+        if stage == "queued" {
+            self.app.world_mut().despawn(entity);
+        }
+        Err(format!(
+            "screenshot timed out after {:?} ({updates} updates, {stage}); diagnostics: {}",
+            started.elapsed(),
+            self.diagnostics()
+        ))
     }
 
     pub fn save_screenshot(&mut self, path: impl AsRef<Path>) -> image::RgbaImage {
@@ -692,17 +723,21 @@ impl TestApp {
         let _capture_scope = self.capture.enter();
         self.app.world_mut().resource_mut::<Recorder>().stop();
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        let mut updates = 0;
         loop {
             if let Some(result) = self.app.world().resource::<Recorder>().result() {
                 return result.unwrap_or_else(|e| panic!("recording failed: {e}"));
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "recording did not finish within 60 s"
-            );
-            if updates < 8 {
-                updates += 1;
+            if std::time::Instant::now() >= deadline {
+                self.app
+                    .world()
+                    .resource::<Recorder>()
+                    .cancel("TestApp recording timed out");
+                panic!(
+                    "recording did not finish within 60 s: {}",
+                    self.diagnostics()
+                );
+            }
+            if self.app.world().resource::<Recorder>().pending_captures() > 0 {
                 self.app.update();
             } else {
                 std::thread::sleep(Duration::from_millis(10));

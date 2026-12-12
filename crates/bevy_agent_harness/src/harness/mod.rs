@@ -1,6 +1,7 @@
 //! The game-side plugin. See [`AgentHarnessPlugin`].
 
 pub mod batch;
+pub mod diagnostics;
 pub mod headless;
 pub mod input;
 pub mod logs;
@@ -9,7 +10,9 @@ mod overlay;
 pub mod record;
 pub mod screenshot;
 pub mod session;
+pub mod shutdown;
 pub mod step;
+pub use shutdown::exit;
 
 use std::net::IpAddr;
 
@@ -28,9 +31,10 @@ use serde_json::{Value, json};
 /// | method | params | result |
 /// |---|---|---|
 /// | `harness.status` | – | frame, time, pause state, entity count, windows, cameras, process, headless, log_capture, recording |
+/// | `harness.diagnostics` | – | wall and simulation timings, render pipeline and capture progress |
 /// | `harness.batch` | `{ "edits": [{ "method", "params" }, ...] }` | `{ "applied", "frame" }` |
 /// | `harness.entity_tree` | `{ "components"?: true }` | `[{ "entity", "name", "parent", "components"? }, ...]` |
-/// | `harness.exit` | – | null; the app exits after the current frame |
+/// | `harness.exit` | – | null; begins bounded capture, recording and render drain |
 /// | `harness.input` | `{ "actions": [Action, ...] }` | `{ "queued": n }` |
 /// | `harness.input.key` | `{ "key": "Space", "state": "tap"\|"press"\|"release", "hold_frames"?: 1 }` | `{ "queued": n }` |
 /// | `harness.input.mouse` | `{ "button": "Left", "state": "tap"\|"press"\|"release", "position"?: [x, y] }` | `{ "queued": n }` |
@@ -47,7 +51,7 @@ use serde_json::{Value, json};
 /// | `harness.wait_frame+watch` | `{ "until_frame": n }` | status once the frame is reached |
 /// | `harness.screenshot` | `{ "path"?: "abs.png", "camera"?: entity, "window"?: entity }` | `{ "id": n }` |
 /// | `harness.screenshot.result+watch` | `{ "id": n }` | `{ "path" }` or `{ "png_base64", "width", "height" }` |
-/// | `harness.record.start` | `{ "path": "abs.mp4", "fps"?: 60, "max_seconds"?: 120, "cursor"?: false, "camera"?: entity, "window"?: entity }` | `{ "path", "fps", "frames", "seconds" }` |
+/// | `harness.record.start` | `{ "path": "abs.mp4", "fps"?: 60, "max_seconds"?: 120, "cursor"?: false, "quality"?: "normal", "camera"?: entity, "window"?: entity }` | `{ "path", "fps", "frames", "seconds" }` |
 /// | `harness.record.stop` | – | the recording's progress, or null if it had already stopped |
 /// | `harness.record.result+watch` | – | `{ "path", "width", "height", "fps", "frames", "seconds", "bytes" }` once the file is finished |
 pub struct AgentHarnessPlugin {
@@ -105,6 +109,7 @@ impl Plugin for AgentHarnessPlugin {
                 .with_method_main("harness.events", observe::events)
                 .with_method_main("harness.types", observe::types)
                 .with_method_main("harness.status", status)
+                .with_method_main("harness.diagnostics", diagnostics::get)
                 .with_method_main("harness.batch", batch::apply)
                 .with_method_main("harness.entity_tree", entity_tree)
                 .with_method_main("harness.exit", exit)
@@ -152,6 +157,8 @@ impl Plugin for AgentHarnessPlugin {
             step::plugin,
             screenshot::plugin,
             record::plugin,
+            diagnostics::plugin,
+            shutdown::plugin,
         ));
         app.insert_resource(ProcessInfo::capture());
         let headless = headless::setup(app);
@@ -222,19 +229,12 @@ impl ProcessInfo {
     fn to_json(&self) -> Value {
         json!({
             "pid": std::process::id(),
+            "launch_id": std::env::var(session::LAUNCH_ENV).ok(),
             "exe": self.exe,
             "uptime": self.started.elapsed().map(|d| d.as_secs_f64()).unwrap_or(0.0),
             "stale": self.stale(),
         })
     }
-}
-
-/// `harness.exit` – ask the app to exit cleanly after the current frame.
-pub fn exit(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
-    // A video being recorded would otherwise be left unfinished and unplayable.
-    record::finish_blocking(world, std::time::Duration::from_secs(10));
-    world.write_message(AppExit::Success);
-    Ok(Value::Null)
 }
 
 #[derive(serde::Deserialize)]
@@ -336,6 +336,7 @@ pub(crate) fn status_value(world: &mut World) -> Value {
 
     json!({
         "frame": frame,
+        "diagnostics": diagnostics::snapshot(world),
         "fps": fps,
         "elapsed": virt.map(|t| t.elapsed_secs_f64()),
         "real_elapsed": real.map(|t| t.elapsed_secs_f64()),

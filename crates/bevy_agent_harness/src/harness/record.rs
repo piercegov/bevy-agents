@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,13 +21,14 @@ use bevy::input::ButtonState;
 use bevy::input::mouse::MouseButtonInput;
 use bevy::prelude::*;
 use bevy::remote::{BrpError, BrpResult};
-use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use bevy::render::view::screenshot::{Capturing, Screenshot, ScreenshotCaptured};
 use bevy::window::PrimaryWindow;
-use serde::Deserialize;
+use crossbeam_channel::{Receiver, Sender, bounded};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::overlay::{Overlay, RIPPLE_SECS, Ripple};
-use super::screenshot::{resolve_target, to_rgba};
+use super::screenshot::{queued_target, resolve_target, to_rgba};
 use super::{invalid_params, parse_params};
 
 /// Overrides the `ffmpeg` executable used for encoding.
@@ -45,7 +45,29 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// rounded to whole nanoseconds still land on consecutive frames.
 const FRAME_EPSILON_SECS: f64 = 0.0005;
 
-type SharedResult = Arc<Mutex<Option<Result<Value, String>>>>;
+/// The writer may be blocked in a pipe write or waiting for ffmpeg. Keep
+/// the child reachable from the main thread without holding a lock over I/O.
+#[derive(Default)]
+struct Progress {
+    result: Option<Result<Value, String>>,
+    child: Option<Child>,
+    requested: u64,
+    received: u64,
+    written: u64,
+    stopping: Option<Instant>,
+}
+
+type Shared = Arc<Mutex<Progress>>;
+
+fn cancel(shared: &Shared, why: &str) {
+    let mut p = shared.lock().unwrap();
+    if p.result.is_none() {
+        p.result = Some(Err(why.into()));
+        if let Some(child) = p.child.as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
 
 enum Msg {
     Frame {
@@ -54,8 +76,18 @@ enum Msg {
         image: Box<Image>,
         overlay: Option<Overlay>,
     },
-    /// No more frames will be requested; `total` captures were.
-    Finish { total: u64 },
+    /// Wake an idle writer to check the final capture count.
+    Finish,
+}
+
+/// Encoding presets. High is available for H.264 outputs only.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+pub enum Quality {
+    #[default]
+    Normal,
+    High,
 }
 
 /// What to record and how.
@@ -71,6 +103,7 @@ pub struct RecordOptions {
     /// button is held and a ripple where one is pressed. Only the video gets
     /// it; the game and its screenshots are untouched.
     pub cursor: bool,
+    pub quality: Quality,
 }
 
 impl RecordOptions {
@@ -80,7 +113,13 @@ impl RecordOptions {
             fps: DEFAULT_FPS,
             max_seconds: DEFAULT_MAX_SECONDS,
             cursor: false,
+            quality: Quality::Normal,
         }
+    }
+
+    pub fn quality(mut self, quality: Quality) -> Self {
+        self.quality = quality;
+        self
     }
 
     pub fn cursor(mut self, cursor: bool) -> Self {
@@ -92,6 +131,7 @@ impl RecordOptions {
 struct Active {
     target: RenderTarget,
     path: PathBuf,
+    quality: Quality,
     fps: f64,
     /// Virtual elapsed time at the first recorded frame.
     start: Option<Duration>,
@@ -100,7 +140,8 @@ struct Active {
     /// Captures requested so far.
     seq: u64,
     max_frames: u64,
-    tx: SyncSender<Msg>,
+    tx: Sender<Msg>,
+    shared: Shared,
     cursor: bool,
     /// Button presses still rippling: where (as a fraction of the window) and
     /// the video frame they started on.
@@ -111,7 +152,8 @@ struct Active {
 #[derive(Resource, Default)]
 pub struct Recorder {
     active: Option<Active>,
-    last: Option<SharedResult>,
+    last: Option<Shared>,
+    reported: bool,
 }
 
 impl Recorder {
@@ -126,29 +168,66 @@ impl Recorder {
             return None;
         }
         match &self.last {
-            Some(shared) => shared.lock().unwrap().clone(),
+            Some(shared) => shared.lock().unwrap().result.clone(),
             None => Some(Err("no recording has been started".into())),
         }
     }
 
     /// Stop requesting frames. Returns false if nothing was being recorded.
     pub fn stop(&mut self) -> bool {
-        self.finish(false)
-    }
-
-    fn finish(&mut self, discard_in_flight: bool) -> bool {
         let Some(active) = self.active.take() else {
             return false;
         };
-        let total = if discard_in_flight { 0 } else { active.seq };
-        let _ = active.tx.send(Msg::Finish { total });
+        active.shared.lock().unwrap().stopping = Some(Instant::now());
+        // A full queue already guarantees a wakeup. Never block exit here.
+        let _ = active.tx.try_send(Msg::Finish);
         true
+    }
+
+    /// Also report auto-stops or encoder failures that finished just before
+    /// the request. A result already returned by record stop is historical.
+    pub(super) fn needs_report(&self) -> bool {
+        self.last.is_some() && !self.reported
+    }
+
+    pub(crate) fn cancel(&self, why: &str) {
+        if let Some(shared) = &self.last {
+            cancel(shared, why);
+        }
+    }
+
+    pub(crate) fn pending_captures(&self) -> u64 {
+        self.last.as_ref().map_or(0, |shared| {
+            let p = shared.lock().unwrap();
+            p.requested.saturating_sub(p.received)
+        })
+    }
+
+    pub(super) fn progress(&self) -> Value {
+        let Some(shared) = &self.last else {
+            return Value::Null;
+        };
+        let p = shared.lock().unwrap();
+        let state = match &p.result {
+            Some(Ok(_)) => "finished",
+            Some(Err(_)) => "failed",
+            None if p.stopping.is_some() => "finalizing",
+            None => "recording",
+        };
+        json!({
+            "state": state, "captures": p.requested,
+            "pending_readbacks": p.requested.saturating_sub(p.received),
+            "frames_written": p.written,
+            "finalizing_ms": p.stopping.filter(|_| p.result.is_none()).map(|t| t.elapsed().as_millis()),
+            "error": p.result.as_ref().and_then(|r| r.as_ref().err()),
+        })
     }
 
     pub(crate) fn status(&self) -> Value {
         match &self.active {
             Some(a) => json!({
                 "path": a.path,
+                "quality": a.quality,
                 "fps": a.fps,
                 "frames": a.emitted,
                 "seconds": a.emitted as f64 / a.fps,
@@ -168,7 +247,7 @@ fn ffmpeg_program() -> String {
 }
 
 /// Encoder arguments for the output format, chosen by file extension.
-fn output_args(path: &Path) -> Result<Vec<&'static str>, String> {
+fn output_args(path: &Path, quality: Quality) -> Result<Vec<&'static str>, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -176,8 +255,12 @@ fn output_args(path: &Path) -> Result<Vec<&'static str>, String> {
         .to_ascii_lowercase();
     // yuv420p needs even dimensions.
     const EVEN: &str = "pad=ceil(iw/2)*2:ceil(ih/2)*2";
+    let (preset, crf) = match quality {
+        Quality::Normal => ("veryfast", "20"),
+        Quality::High => ("slow", "17"),
+    };
     let x264 = [
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-vf", EVEN,
+        "-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p", "-vf", EVEN,
     ];
     Ok(match ext.as_str() {
         "mp4" | "m4v" | "mov" => {
@@ -186,6 +269,12 @@ fn output_args(path: &Path) -> Result<Vec<&'static str>, String> {
             args
         }
         "mkv" => x264.to_vec(),
+        "webm" | "gif" if quality == Quality::High => {
+            return Err(
+                "high quality requires H.264 (.mp4, .m4v, .mov or .mkv); use normal for WebM/GIF"
+                    .into(),
+            );
+        }
         "webm" => vec![
             "-c:v",
             "libvpx-vp9",
@@ -216,6 +305,9 @@ pub fn start(world: &mut World, target: RenderTarget, opts: RecordOptions) -> Re
             active.path.display()
         ));
     }
+    if world.resource::<Recorder>().result().is_none() {
+        return Err("previous recording is still finalizing; wait for record stop".into());
+    }
     if !(opts.fps.is_finite() && (1.0..=240.0).contains(&opts.fps)) {
         return Err("`fps` must be between 1 and 240".into());
     }
@@ -229,7 +321,7 @@ pub fn start(world: &mut World, target: RenderTarget, opts: RecordOptions) -> Re
             .map(|d| d.join(&opts.path))
             .unwrap_or(opts.path)
     };
-    let args = output_args(&path)?;
+    let args = output_args(&path, opts.quality)?;
 
     let ffmpeg = ffmpeg_program();
     let found = Command::new(&ffmpeg)
@@ -237,8 +329,20 @@ pub fn start(world: &mut World, target: RenderTarget, opts: RecordOptions) -> Re
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
-    if !found.is_ok_and(|s| s.success()) {
+        .spawn()
+        .and_then(|mut probe| {
+            let started = Instant::now();
+            while started.elapsed() < DRAIN_TIMEOUT {
+                if let Some(status) = probe.try_wait()? {
+                    return Ok(status.success());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = probe.kill();
+            let _ = probe.wait();
+            Ok(false)
+        });
+    if !found.unwrap_or(false) {
         return Err(format!(
             "recording needs ffmpeg, but `{ffmpeg}` could not be run; install ffmpeg or point \
              {FFMPEG_ENV} at it"
@@ -249,60 +353,64 @@ pub fn start(world: &mut World, target: RenderTarget, opts: RecordOptions) -> Re
             .map_err(|e| format!("creating {}: {e}", parent.display()))?;
     }
 
-    let (tx, rx) = sync_channel(QUEUE_FRAMES);
-    let shared = SharedResult::default();
+    let (tx, rx) = bounded(QUEUE_FRAMES);
+    let shared = Shared::default();
     let writer = Writer {
+        shared: shared.clone(),
         ffmpeg,
         args,
         path: path.clone(),
+        quality: opts.quality,
         fps: opts.fps,
         encoder: None,
         frames: 0,
         error: None,
     };
-    let result = shared.clone();
     std::thread::Builder::new()
         .name("bevy-agent-record".into())
-        .spawn(move || writer.run(rx, result))
+        .spawn(move || writer.run(rx))
         .map_err(|e| format!("starting the recording thread: {e}"))?;
 
     let mut recorder = world.resource_mut::<Recorder>();
-    recorder.last = Some(shared);
+    recorder.last = Some(shared.clone());
+    recorder.reported = false;
     recorder.active = Some(Active {
         target,
         path,
+        quality: opts.quality,
         fps: opts.fps,
         start: None,
         emitted: 0,
         seq: 0,
         max_frames: (opts.max_seconds * opts.fps).ceil().max(1.0) as u64,
         tx,
+        shared,
         cursor: opts.cursor,
         ripples: Vec::new(),
     });
     Ok(())
 }
 
-/// Stop and wait for the file to be finished, giving up on captures that have
-/// not arrived yet. For use when the app is about to exit.
+/// Wait only when readbacks have already been delivered. For shutdown use
+/// `harness.exit`, which keeps driving the main schedule while captures drain.
 pub fn finish_blocking(world: &mut World, limit: Duration) {
     let Some(mut recorder) = world.get_resource_mut::<Recorder>() else {
         return;
     };
-    if !recorder.finish(true) {
-        return;
-    }
+    recorder.stop();
     let deadline = Instant::now() + limit;
     while recorder.result().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
+    recorder.cancel("recording finalization timed out");
 }
 
 fn capture_frames(
     mut commands: Commands,
     mut recorder: ResMut<Recorder>,
     time: Res<Time<Virtual>>,
-    windows: Query<(&Window, Option<&PrimaryWindow>)>,
+    windows: Query<(Entity, &Window, Has<PrimaryWindow>)>,
+    shots: Query<(Entity, &Screenshot), Without<Capturing>>,
     buttons: Option<Res<ButtonInput<MouseButton>>>,
     presses: Option<MessageReader<MouseButtonInput>>,
 ) {
@@ -314,14 +422,31 @@ fn capture_frames(
             .count()
             > 0
     });
+    if let Some(shared) = &recorder.last {
+        let p = shared.lock().unwrap();
+        if p.result.is_some() {
+            drop(p);
+            if recorder.is_recording() {
+                recorder.stop();
+            }
+            return;
+        }
+        if p.stopping
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(120))
+        {
+            drop(p);
+            recorder.cancel("ffmpeg finalization timed out");
+            return;
+        }
+    }
     let Some(active) = recorder.bypass_change_detection().active.as_mut() else {
         return;
     };
     // The cursor as a fraction of the window, which is what the video shows.
     let cursor = if active.cursor {
         let mut found = None;
-        for (window, primary) in &windows {
-            if primary.is_some() || found.is_none() {
+        for (_, window, primary) in &windows {
+            if primary || found.is_none() {
                 found = Some(window);
             }
         }
@@ -366,17 +491,40 @@ fn capture_frames(
             .ripples
             .retain(|&(_, started)| ((due - started) as f32 / fps) < RIPPLE_SECS);
         let tx = active.tx.clone();
-        commands.spawn(Screenshot(active.target.clone())).observe(
-            move |captured: On<ScreenshotCaptured>| {
-                // Blocks while the encoder is behind, so no frame is dropped.
-                let _ = tx.send(Msg::Frame {
-                    seq,
-                    repeat,
-                    image: Box::new(captured.event().image.clone()),
-                    overlay: overlay.clone(),
-                });
-            },
-        );
+        let shared = active.shared.clone();
+        shared.lock().unwrap().requested = active.seq;
+        let queued = if shots.is_empty() {
+            None
+        } else {
+            let primary = windows
+                .iter()
+                .find(|(_, _, primary)| *primary)
+                .map(|(e, _, _)| e);
+            queued_target(&active.target, primary, shots.iter())
+        };
+        let mut capture = match queued {
+            Some(entity) => commands.entity(entity),
+            None => commands.spawn(Screenshot(active.target.clone())),
+        };
+        capture.observe(move |captured: On<ScreenshotCaptured>| {
+            // Bound backpressure too: a wedged encoder must not permanently
+            // block the main schedule that serves BRP and handles shutdown.
+            shared.lock().unwrap().received += 1;
+            if tx
+                .send_timeout(
+                    Msg::Frame {
+                        seq,
+                        repeat,
+                        image: Box::new(captured.event().image.clone()),
+                        overlay: overlay.clone(),
+                    },
+                    DRAIN_TIMEOUT,
+                )
+                .is_err()
+            {
+                cancel(&shared, "recording queue stalled or closed");
+            }
+        });
     }
     if active.emitted >= active.max_frames {
         info!(
@@ -388,7 +536,6 @@ fn capture_frames(
 }
 
 struct Encoder {
-    child: Child,
     stdin: ChildStdin,
     stderr: std::thread::JoinHandle<String>,
     width: u32,
@@ -396,9 +543,11 @@ struct Encoder {
 }
 
 struct Writer {
+    shared: Shared,
     ffmpeg: String,
     args: Vec<&'static str>,
     path: PathBuf,
+    quality: Quality,
     fps: f64,
     encoder: Option<Encoder>,
     frames: u64,
@@ -406,21 +555,27 @@ struct Writer {
 }
 
 impl Writer {
-    fn run(mut self, rx: Receiver<Msg>, result: SharedResult) {
+    fn run(mut self, rx: Receiver<Msg>) {
         // Captures can complete out of order; write them by sequence number.
         let mut pending: BTreeMap<u64, (u32, Box<Image>, Option<Overlay>)> = BTreeMap::new();
         let mut next = 0u64;
-        let mut total: Option<u64> = None;
         loop {
-            if total.is_some_and(|t| next >= t) {
+            let progress = self.shared.lock().unwrap();
+            if progress.result.is_some()
+                || (progress.stopping.is_some() && next == progress.requested)
+            {
                 break;
             }
-            let msg = match total {
-                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                Some(_) => rx.recv_timeout(DRAIN_TIMEOUT),
+            let stopping = progress.stopping;
+            drop(progress);
+            let msg = match stopping {
+                None => rx.recv().ok(),
+                Some(at) => rx
+                    .recv_timeout(DRAIN_TIMEOUT.saturating_sub(at.elapsed()))
+                    .ok(),
             };
             match msg {
-                Ok(Msg::Frame {
+                Some(Msg::Frame {
                     seq,
                     repeat,
                     image,
@@ -428,12 +583,19 @@ impl Writer {
                 }) => {
                     pending.insert(seq, (repeat, image, overlay));
                 }
-                Ok(Msg::Finish { total: t }) => total = Some(t),
-                Err(_) => break,
+                Some(Msg::Finish) => (),
+                None => {
+                    let p = self.shared.lock().unwrap();
+                    self.error = Some(format!(
+                        "incomplete recording: received {next} consecutive captures of {}",
+                        p.requested
+                    ));
+                    break;
+                }
             }
-            // A capture that never arrives must not hold up the rest.
             if pending.len() > QUEUE_FRAMES * 2 {
-                next = *pending.keys().next().unwrap();
+                self.error = Some(format!("missing recording capture {next}"));
+                break;
             }
             while let Some((repeat, image, overlay)) = pending.remove(&next) {
                 next += 1;
@@ -443,8 +605,13 @@ impl Writer {
                     self.error = Some(e);
                 }
             }
+            if self.error.is_some() {
+                break;
+            }
         }
-        *result.lock().unwrap() = Some(self.finish());
+        let shared = self.shared.clone();
+        let result = self.finish();
+        shared.lock().unwrap().result.get_or_insert(result);
     }
 
     fn write(&mut self, image: Image, repeat: u32, overlay: Option<Overlay>) -> Result<(), String> {
@@ -482,6 +649,7 @@ impl Writer {
                 .map_err(|e| format!("writing to ffmpeg: {e}"))?;
             self.frames += 1;
         }
+        self.shared.lock().unwrap().written = self.frames;
         Ok(())
     }
 
@@ -506,8 +674,14 @@ impl Writer {
             let _ = stderr.read_to_string(&mut text);
             text
         });
+        let mut p = self.shared.lock().unwrap();
+        if p.result.is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("recording cancelled".into());
+        }
+        p.child = Some(child);
         Ok(Encoder {
-            child,
             stdin,
             stderr,
             width,
@@ -522,16 +696,27 @@ impl Writer {
                 .unwrap_or_else(|| "no frames were captured".into()));
         };
         let Encoder {
-            mut child,
             stdin,
             stderr,
             width,
             height,
         } = encoder;
         drop(stdin);
-        let status = child
-            .wait()
-            .map_err(|e| format!("waiting for ffmpeg: {e}"))?;
+        let status = loop {
+            if let Some(status) = self
+                .shared
+                .lock()
+                .unwrap()
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .map_err(|e| format!("waiting for ffmpeg: {e}"))?
+            {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let stderr = stderr.join().unwrap_or_default();
         if !status.success() || self.error.is_some() {
             let mut message = self
@@ -543,14 +728,24 @@ impl Writer {
             }
             return Err(message);
         }
+        let bytes = std::fs::metadata(&self.path)
+            .map_err(|e| format!("checking ffmpeg output {}: {e}", self.path.display()))?
+            .len();
+        if bytes == 0 {
+            return Err(format!(
+                "ffmpeg left an empty file at {}",
+                self.path.display()
+            ));
+        }
         Ok(json!({
             "path": self.path,
+            "quality": self.quality,
             "width": width,
             "height": height,
             "fps": self.fps,
             "frames": self.frames,
             "seconds": self.frames as f64 / self.fps,
-            "bytes": std::fs::metadata(&self.path).map(|m| m.len()).ok(),
+            "bytes": bytes,
         }))
     }
 }
@@ -559,6 +754,8 @@ impl Writer {
 struct StartParams {
     /// Output file; relative paths are resolved against the game's working directory.
     path: Option<PathBuf>,
+    #[serde(default)]
+    quality: Quality,
     #[serde(default)]
     fps: Option<f64>,
     #[serde(default)]
@@ -574,6 +771,7 @@ struct StartParams {
 
 /// `harness.record.start`
 pub fn start_method(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
+    super::shutdown::allow_capture(world)?;
     let p: StartParams = parse_params(params)?;
     let path = p.path.ok_or_else(|| invalid_params("`path` is required"))?;
     let target = resolve_target(world, p.camera, p.window)?;
@@ -582,6 +780,7 @@ pub fn start_method(In(params): In<Option<Value>>, world: &mut World) -> BrpResu
         fps: p.fps.unwrap_or(DEFAULT_FPS),
         max_seconds: p.max_seconds.unwrap_or(DEFAULT_MAX_SECONDS),
         cursor: p.cursor,
+        quality: p.quality,
     };
     start(world, target, opts).map_err(invalid_params)?;
     Ok(world.resource::<Recorder>().status())
@@ -599,12 +798,15 @@ pub fn stop_method(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
 }
 
 /// `harness.record.result+watch`
-pub fn poll_result(In(_): In<Option<Value>>, recorder: Res<Recorder>) -> BrpResult<Option<Value>> {
-    match recorder.result() {
-        None => Ok(None),
-        Some(Ok(v)) => Ok(Some(v)),
-        Some(Err(e)) => Err(BrpError::internal(e)),
-    }
+pub fn poll_result(
+    In(_): In<Option<Value>>,
+    mut recorder: ResMut<Recorder>,
+) -> BrpResult<Option<Value>> {
+    let Some(result) = recorder.result() else {
+        return Ok(None);
+    };
+    recorder.reported = true;
+    result.map(Some).map_err(BrpError::internal)
 }
 
 #[cfg(test)]
@@ -612,10 +814,83 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats() {
-        assert!(output_args(Path::new("a/demo.mp4")).is_ok());
-        assert!(output_args(Path::new("demo.GIF")).is_ok());
-        assert!(output_args(Path::new("demo.avi")).is_err());
-        assert!(output_args(Path::new("demo")).is_err());
+    fn already_finalizing_video_blocks_exit_and_propagates_failure() {
+        use crate::harness::{screenshot, shutdown};
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, plugin, screenshot::plugin, shutdown::plugin));
+        let progress = Shared::default();
+        progress.lock().unwrap().stopping = Some(Instant::now());
+        app.world_mut().resource_mut::<Recorder>().last = Some(progress.clone());
+        shutdown::exit(In(None), app.world_mut()).unwrap();
+        app.update();
+        assert!(app.should_exit().is_none());
+        progress.lock().unwrap().result = Some(Err("ffmpeg failed".into()));
+        app.update();
+        assert_eq!(app.should_exit(), Some(AppExit::error()));
+    }
+
+    #[test]
+    fn missing_readback_is_not_a_successfully_shortened_video() {
+        let (tx, rx) = bounded(1);
+        let shared = Shared::default();
+        {
+            let mut p = shared.lock().unwrap();
+            p.requested = 1;
+            p.stopping = Some(Instant::now() - DRAIN_TIMEOUT);
+        }
+        tx.try_send(Msg::Finish).unwrap();
+        Writer {
+            shared: shared.clone(),
+            ffmpeg: "unused".into(),
+            args: vec![],
+            path: PathBuf::new(),
+            quality: Quality::Normal,
+            fps: 60.0,
+            encoder: None,
+            frames: 0,
+            error: None,
+        }
+        .run(rx);
+        let mut p = shared.lock().unwrap();
+        assert!(
+            p.result
+                .take()
+                .unwrap()
+                .unwrap_err()
+                .contains("incomplete recording")
+        );
+    }
+
+    #[test]
+    fn presets_and_formats() {
+        let normal: StartParams = serde_json::from_value(json!({"path": "demo.mp4"})).unwrap();
+        assert_eq!(normal.quality, Quality::Normal);
+        assert!(serde_json::from_value::<StartParams>(json!({"quality": "max"})).is_err());
+        for file in ["demo.mp4", "demo.m4v", "demo.MOV", "demo.mkv"] {
+            for (quality, preset, crf) in [
+                (Quality::Normal, "veryfast", "20"),
+                (Quality::High, "slow", "17"),
+            ] {
+                let args = output_args(Path::new(file), quality).unwrap();
+                assert_eq!(
+                    &args[..8],
+                    &[
+                        "-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"
+                    ]
+                );
+                assert!(args[9].starts_with("pad="));
+                assert_eq!(args.contains(&"+faststart"), file != "demo.mkv");
+            }
+        }
+        for file in ["demo.GIF", "demo.webm"] {
+            assert!(output_args(Path::new(file), Quality::Normal).is_ok());
+            assert!(
+                output_args(Path::new(file), Quality::High)
+                    .unwrap_err()
+                    .contains("H.264")
+            );
+        }
+        assert!(output_args(Path::new("demo.avi"), Quality::Normal).is_err());
+        assert!(output_args(Path::new("demo"), Quality::Normal).is_err());
     }
 }

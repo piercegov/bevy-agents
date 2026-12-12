@@ -165,3 +165,16 @@ fn entity_tree_lists_names_parents_and_components() {
         .unwrap();
     assert!(rows[0].get("components").is_none());
 }
+
+#[test]
+fn diagnostics_separate_manual_time_from_wall_and_missing_render_data() {
+    let mut app = TestApp::builder()
+        .dt(std::time::Duration::from_millis(100))
+        .build();
+    assert!(app.diagnostics()["wall"]["frame_ms"].is_null());
+    app.advance(3);
+    let snapshot = app.diagnostics();
+    assert!(snapshot["render"].is_null());
+    assert!(snapshot["wall"]["frame_ms"].is_number());
+    assert_eq!(snapshot["simulation_ms"], 100.0);
+}
