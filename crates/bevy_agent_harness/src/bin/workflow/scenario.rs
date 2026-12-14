@@ -90,6 +90,16 @@ pub(super) fn failure(error: &anyhow::Error) -> Value {
     let mut result = error
         .downcast_ref::<Observation>()
         .map(|o| o.0.clone())
+        .or_else(|| {
+            error
+                .downcast_ref::<super::script::Failure>()
+                .map(|f| f.0.clone())
+        })
+        .or_else(|| {
+            error
+                .downcast_ref::<bevy_agent_harness::harness::script::Line>()
+                .map(|l| json!(l))
+        })
         .unwrap_or_else(|| json!({}));
     if let Some(d) = error.downcast_ref::<super::diagnostics::Evidence>() {
         result["diagnostics"] = d.snapshot.clone();

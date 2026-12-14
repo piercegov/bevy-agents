@@ -271,6 +271,33 @@ An error stops execution and identifies the one-based step and command. Earlier 
 remain applied, including successful edits in the same group. A failure can leave time
 paused or a key held. Release inputs and resume or restart before retrying.
 
+#### Live scripts
+
+Use [scripts](crates/bevy_agent_harness/examples/scripts/README.md) for checks that depend on live
+state. Rebuild the game and CLI once with the updated harness, then edit and
+rerun scripts on the same game. Try the [demo check](crates/bevy_agent_harness/examples/scripts/check.ba)
+or the [recording](crates/bevy_agent_harness/examples/scripts/clip.ba) with ffmpeg installed.
+
+```sh
+bevy-agent script run crates/bevy_agent_harness/examples/scripts/check.ba --json
+bevy-agent script run crates/bevy_agent_harness/examples/scripts/clip.ba --var frames=120
+bevy-agent script run - <<'BA'
+pause
+let before = @Player.Health
+queue space
+step 2
+assert @Player.Health < $before
+resume
+BA
+```
+
+The CLI expands includes. The game executes queries, edits, control flow,
+assertions and captures in order, with no client round trip per step.
+`--json` reports source locations and expected and actual values on failed
+checks. Checkpoints restore selected reflected values on existing entities.
+Use `ScriptAppExt::register_script_command` for game-specific actions or a
+full reset. Discover the available actions with `bevy-agent script commands`.
+
 #### Record a high-quality clip
 
 ```sh

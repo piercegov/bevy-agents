@@ -43,7 +43,9 @@
 //! ```
 
 pub mod harness;
+pub mod reflection;
 pub mod testing;
+pub use harness::script::ScriptAppExt;
 
 #[cfg(feature = "client")]
 pub mod client;

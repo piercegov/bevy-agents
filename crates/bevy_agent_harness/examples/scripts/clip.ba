@@ -1,0 +1,21 @@
+include "setup.ba"
+param frames = 120
+param out = "target/shots/demo"
+wait until Loading.done == true within 900
+pause
+checkpoint demo @Camera.Transform, @Player.Transform, @Player.Speed, @Player.Health, Score
+let target = nearest(Coin, [0, 0, 0])
+call stage($target, [-60, -60, 0])
+let before = @Player.Health
+let start = @Player.Transform.translation.x
+record start $out + ".mp4" high
+queue --down d
+queue space
+step $frames
+key --up d
+record stop
+assert @Player.Health < $before
+assert @Player.Transform.translation.x > $start
+screenshot $out + ".png"
+reset demo
+resume

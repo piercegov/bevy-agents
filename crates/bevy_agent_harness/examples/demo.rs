@@ -4,6 +4,7 @@
 //! bevy-agent run -- cargo run -p bevy_agent_harness --example demo
 //! bevy-agent status
 //! bevy-agent scenario run crates/bevy_agent_harness/examples/preview.json
+//! bevy-agent script run crates/bevy_agent_harness/examples/scripts/check.ba
 //! bevy-agent ls --short
 //! bevy-agent key Space          # player takes damage
 //! bevy-agent click 200 100      # spawns a coin at the cursor
@@ -20,7 +21,7 @@ use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp, render_resource::PipelineCache};
-use bevy_agent_harness::AgentHarnessPlugin;
+use bevy_agent_harness::{AgentHarnessPlugin, ScriptAppExt};
 
 #[derive(Component, Reflect, Debug, Default)]
 #[reflect(Component)]
@@ -92,6 +93,15 @@ fn main() {
         .register_type::<SpawnCoin>()
         .add_message::<SpawnCoin>()
         .add_observer(heal)
+        .register_script_command("heal", |world, args| {
+            let amount: f32 = serde_json::from_value(args)?;
+            anyhow::ensure!(
+                amount.is_finite() && amount >= 0.,
+                "expected nonnegative healing"
+            );
+            world.trigger(Heal { amount });
+            Ok(serde_json::json!(amount))
+        })
         .init_resource::<Score>()
         .register_type::<Loading>()
         .init_resource::<Loading>()

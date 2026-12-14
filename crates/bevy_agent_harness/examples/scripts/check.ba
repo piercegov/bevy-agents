@@ -1,0 +1,23 @@
+include "setup.ba"
+wait until Loading.done == true within 900
+pause
+checkpoint demo @Camera.Transform, @Player.Transform, @Player.Speed, @Player.Health, Score
+let coins = all(Coin, Transform)
+assert len($coins) > 0
+for coin in $coins
+    assert exists($coin)
+end
+let target = nearest(Coin, @Player)
+call stage($target, [0, -60, 0])
+let before = @Player.Health
+let score = Score
+key space
+step 1
+assert @Player.Health < $before
+assert Score == $score
+if @Player.Health < 100
+    do heal 10
+    assert @Player.Health == 100
+end
+reset demo
+resume

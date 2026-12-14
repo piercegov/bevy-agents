@@ -22,7 +22,7 @@ fn check_mutable(world: &World, name: &str) -> Result<(), BrpError> {
     Ok(())
 }
 
-fn edit(world: &mut World, mut edit: Value) -> BrpResult {
+pub(super) fn edit(world: &mut World, mut edit: Value) -> BrpResult {
     let params = edit
         .get_mut("params")
         .ok_or_else(|| invalid_params("missing params"))?

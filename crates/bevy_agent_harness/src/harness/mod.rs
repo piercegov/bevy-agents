@@ -9,6 +9,7 @@ mod observe;
 mod overlay;
 pub mod record;
 pub mod screenshot;
+pub mod script;
 pub mod session;
 pub mod shutdown;
 pub mod step;
@@ -32,6 +33,9 @@ use serde_json::{Value, json};
 /// |---|---|---|
 /// | `harness.status` | – | frame, time, pause state, entity count, windows, cameras, process, headless, log_capture, recording |
 /// | `harness.diagnostics` | – | wall and simulation timings, render pipeline and capture progress |
+/// | `harness.script.commands` | – | game-specific command names |
+/// | `harness.script.run` | source lines, variables, cwd, timeout | report or pending id |
+/// | `harness.script.result+watch` | `{ "id": n }` | script report |
 /// | `harness.batch` | `{ "edits": [{ "method", "params" }, ...] }` | `{ "applied", "frame" }` |
 /// | `harness.entity_tree` | `{ "components"?: true }` | `[{ "entity", "name", "parent", "components"? }, ...]` |
 /// | `harness.exit` | – | null; begins bounded capture, recording and render drain |
@@ -111,6 +115,9 @@ impl Plugin for AgentHarnessPlugin {
                 .with_method_main("harness.status", status)
                 .with_method_main("harness.diagnostics", diagnostics::get)
                 .with_method_main("harness.batch", batch::apply)
+                .with_method_main("harness.script.commands", script::commands)
+                .with_method_main("harness.script.run", script::run)
+                .with_watching_method_main("harness.script.result+watch", script::result)
                 .with_method_main("harness.entity_tree", entity_tree)
                 .with_method_main("harness.exit", exit)
                 .with_method_main("harness.input", input::inject_batch)
@@ -134,7 +141,7 @@ impl Plugin for AgentHarnessPlugin {
                 .with_method_main("harness.record.start", record::start_method)
                 .with_method_main("harness.record.stop", record::stop_method)
                 .with_watching_method_main("harness.record.result+watch", record::poll_result);
-            app.add_plugins(remote);
+            app.add_plugins((remote, script::plugin));
             if self.http {
                 app.add_plugins(
                     RemoteHttpPlugin::default()

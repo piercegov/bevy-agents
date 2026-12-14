@@ -190,6 +190,51 @@ The CLI waits for each operation, then stops on the first error with the step nu
 and command. Earlier changes remain applied. Release held input or resume as needed.
 Inspect each PNG after the run. Paths are relative to the CLI working directory.
 
+## Edit and rerun live scripts
+
+With a current harness and CLI, run `bevy-agent script run FILE --json` or
+pipe a script to `bevy-agent script run -`. Edit the file and rerun against
+the same session. Use the actual game's types. This example fits the demo.
+
+```sh
+bevy-agent script run - --var frames=120 --json <<'BA'
+wait until Loading.done == true within 900
+pause
+checkpoint demo @Player.Transform, @Player.Health, Score
+let coin = nearest(Coin, @Player)
+set @Player.Transform.translation = $coin.Transform.translation + [0, -60, 0]
+let before = @Player.Health
+queue space
+step $frames
+assert @Player.Health < $before
+screenshot "target/shots/hit.png"
+reset demo
+resume
+BA
+```
+
+Use `let` for snapshots, `param frames = 60` for defaults, `named("Coin 1")`
+for spaces, `all(Coin, Transform)` for IDs and `nearest(Coin, [x,y,z])`
+for local Transform proximity. Use `for id in all(Coin)`, `if` / `else`
+and `setup place(target, offset)` blocks closed by `end`. Use
+`include "setup.ba"` relative to the calling file and
+`call place($coin, [0,-60,0])`. Discover game commands with
+`bevy-agent script commands` and call one with `do heal 10`.
+
+The game executes adjacent instructions in the same update. A blocking
+`key space` waits for delivery. Use `queue space` immediately before `step`
+to land on its first frame. For a precise clip, pause and use
+`record start "clip.mp4" high`, queue input, step, then `record stop`.
+`step until Score > 0 within 120` advances one step per retry.
+`wait until` samples without advancing virtual time itself. Use the outer
+`--timeout` for the whole run. Inspect saved PNGs.
+
+Failed assertions exit nonzero with source, operator, expected and actual
+values. Earlier edits remain. Checkpoints persist across runs in this process
+and restore only the named whole reflected values on surviving entities.
+Use a game-supplied reset for entity lifetimes, physics or other hidden state.
+See `crates/bevy_agent_harness/examples/scripts/README.md` in the harness repo.
+
 ## Diagnose a slow or failed capture
 
 Run `bevy-agent diagnostics --json` twice. Compare `frame`, `render.completed`

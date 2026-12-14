@@ -13,7 +13,7 @@ use bevy::asset::uuid::Uuid;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::type_paths;
+use crate::{reflection::resolve_in, type_paths};
 
 /// Default BRP endpoint (`RemoteHttpPlugin` default address and port).
 pub const DEFAULT_URL: &str = "http://127.0.0.1:15702";
@@ -715,55 +715,6 @@ pub fn observe_params(event: &str, entity: Option<u64>) -> Value {
         p["entity"] = json!(e);
     }
     p
-}
-
-fn resolve_in(name: &str, registry: &[String], kind: &str) -> Result<String> {
-    if registry.iter().any(|r| r == name) {
-        return Ok(name.to_string());
-    }
-    let short = short_name(name);
-    // Match "Foo" against "a::b::Foo", and "b::Foo" against "a::b::Foo".
-    let mut matches: Vec<&String> = registry
-        .iter()
-        .filter(|r| {
-            r.ends_with(name) && r[..r.len() - name.len()].ends_with("::")
-                || short_name(r) == short && !name.contains("::")
-        })
-        .collect();
-    matches.sort();
-    matches.dedup();
-    match matches.as_slice() {
-        [one] => Ok((*one).clone()),
-        [] => {
-            // Suggest close names.
-            let lower = short.to_ascii_lowercase();
-            let mut suggestions: Vec<&String> = registry
-                .iter()
-                .filter(|r| short_name(r).to_ascii_lowercase().contains(&lower))
-                .take(8)
-                .collect();
-            suggestions.sort();
-            if suggestions.is_empty() {
-                bail!("unknown {kind} `{name}`")
-            } else {
-                bail!(
-                    "unknown {kind} `{name}`; did you mean one of: {}",
-                    suggestions
-                        .iter()
-                        .map(|s| s.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }
-        }
-        many => bail!(
-            "{kind} `{name}` is ambiguous: {}",
-            many.iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
 }
 
 /// `a::b::Foo<c::Bar>` → `Foo<Bar>`.

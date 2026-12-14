@@ -1,11 +1,9 @@
 //! Match the serialized shape shown by `resource get`. This also works with
 //! games that only implement Bevy's built-in resource methods.
-use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use bevy::reflect::{Access, ParsedPath};
-use bevy::remote::error_codes;
 use bevy_agent_harness::client::{BrpClient, RpcError};
 use serde_json::{Value, json};
 
@@ -62,35 +60,7 @@ impl<'a> Condition<'a> {
     }
 
     fn matches(&self, actual: &Value) -> Result<bool> {
-        // Avoid rounding distinct integer ids to the same f64.
-        let integer = |v: &Value| {
-            v.as_i64()
-                .map(i128::from)
-                .or_else(|| v.as_u64().map(i128::from))
-        };
-        let numeric = match (integer(actual), integer(&self.expected)) {
-            (Some(a), Some(b)) => Some(a.cmp(&b)),
-            _ => actual
-                .as_f64()
-                .zip(self.expected.as_f64())
-                .and_then(|(a, b)| a.partial_cmp(&b)),
-        };
-        let equal = numeric.map_or_else(|| actual == &self.expected, Ordering::is_eq);
-        Ok(match self.op {
-            "=" | "==" => equal,
-            "!=" => !equal,
-            _ => {
-                let order =
-                    numeric.context("ordering comparisons require a numeric resource field")?;
-                match self.op {
-                    ">" => order.is_gt(),
-                    ">=" => order.is_ge(),
-                    "<" => order.is_lt(),
-                    "<=" => order.is_le(),
-                    _ => unreachable!(),
-                }
-            }
-        })
+        bevy_agent_harness::reflection::compare(actual, self.op, &self.expected)
     }
 }
 
@@ -108,14 +78,8 @@ impl std::fmt::Display for Observation {
 }
 
 fn absent(e: &anyhow::Error) -> bool {
-    // Bevy 0.20 can emit RESOURCE_ERROR before the registered type has a
-    // resource entity. Serialization/reflection failures are permanent errors.
-    e.downcast_ref::<RpcError>().is_some_and(|rpc| {
-        rpc.code == i64::from(error_codes::RESOURCE_NOT_PRESENT)
-            || (rpc.code == i64::from(error_codes::RESOURCE_ERROR)
-                && (rpc.message.contains("Resource entity does not exist")
-                    || rpc.message.contains("Resource not registered:")))
-    })
+    e.downcast_ref::<RpcError>()
+        .is_some_and(|rpc| bevy_agent_harness::reflection::missing_resource(rpc.code, &rpc.message))
 }
 
 pub(super) fn wait(client: &BrpClient, expr: &str, timeout: Duration) -> Result<Value> {

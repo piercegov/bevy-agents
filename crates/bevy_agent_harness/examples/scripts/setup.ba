@@ -1,0 +1,7 @@
+# Shared by both demo scripts. The Coin stays out of pickup range.
+setup stage(target, offset)
+    set @Camera.Transform.translation = [0, 0, 0]
+    set @Player.Transform.translation = $target.Transform.translation + $offset
+    set @Player.Speed.0 = 60
+    do heal 100
+end

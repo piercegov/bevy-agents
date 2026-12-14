@@ -14,6 +14,9 @@ the raw protocol does not.
 | `harness.diagnostics` | none | `{ frame, paused, wall, simulation_ms, render, screenshots, recording, shutting_down }` |
 | `harness.entity_tree` | `{ components?: true }` | `[{ entity, name, parent, components? }]` for every entity in one frame (`ls` uses it; a batch of `world.list_components` costs a frame per entity) |
 | `harness.batch` | `{ edits: [{ method, params }, ...] }` | `{ frame, applied }` for one frame of ordered edits. On error, `error.data` has zero-based `index` and `applied` |
+| `harness.script.commands` | none | sorted game command names for `do` |
+| `harness.script.run` | `{ lines: [{ file, line, command }], vars?: object, cwd: absolute_path, timeout: seconds }` | a report for immediate completion or `{ id }` |
+| `harness.script.result+watch` | `{ id }` | the completed script report |
 | `harness.exit` | none | `null` acknowledges a request. Readbacks, recording and pipelines drain across updates before the final render wait. Only the launch monitor can confirm process exit |
 | `harness.input.key` | `{ key?: KeyCode, keys?: [KeyCode], state?: "tap"\|"press"\|"release", hold_frames?: 1, delay?: 0 }` | `{ queued, horizon_frames }` |
 | `harness.input.mouse` | `{ button?: "Left", state?: "tap"\|"press"\|"release", position?: [x, y], hold_frames?, delay? }` | `{ queued, horizon_frames }` |
@@ -42,6 +45,14 @@ BRP params. It runs in one exclusive world access. An ordinary JSON-RPC batch ca
 multiple frames. A failed edit stops the group and earlier edits remain applied.
 The CLI groups adjacent edits and numbers scenario steps starting at **1**.
 `wait --until` uses `world.list_resources` and samples `world.get_resources` in the CLI.
+
+For scripts the CLI expands includes and skips blank lines and full-line
+comments. Send one-based source locations. The game resolves short type names,
+runs until an update is needed, and continues in `RemoteLast`. Watch the
+returned ID and disconnect on the first result. Reading results never reruns a
+script. The last eight asynchronous reports remain available. A report with
+`ok: false` is a script failure even on a successful RPC. Check `error`, `file`,
+`line`, `command` and any `op`, `actual`, `expected` and previous `outputs`.
 
 The diagnostics snapshot is also in status. `wall` has `frame_ms`, `smoothed_ms`
 and `main_ms`. `render` has `completed`, `age_ms`, CPU `schedule_ms`, `gpu_ms`

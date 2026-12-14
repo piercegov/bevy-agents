@@ -841,3 +841,42 @@ pub fn inject_batch(In(params): In<Option<Value>>, mut queue: ResMut<InputQueue>
     }
     Ok(queued(&queue))
 }
+
+/// Accept `space`, `Space`, `w`, `KeyW`, `left`, `ArrowLeft`, `1`, `Digit1`, `f5`.
+pub fn normalize_key(k: String) -> String {
+    let lower = k.to_ascii_lowercase();
+    if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphabetic()) {
+        return format!("Key{}", k.to_ascii_uppercase());
+    }
+    if k.len() == 1 && k.chars().all(|c| c.is_ascii_digit()) {
+        return format!("Digit{k}");
+    }
+    match lower.as_str() {
+        "space" => "Space".into(),
+        "enter" | "return" => "Enter".into(),
+        "esc" | "escape" => "Escape".into(),
+        "tab" => "Tab".into(),
+        "backspace" => "Backspace".into(),
+        "delete" | "del" => "Delete".into(),
+        "left" | "arrowleft" => "ArrowLeft".into(),
+        "right" | "arrowright" => "ArrowRight".into(),
+        "up" | "arrowup" => "ArrowUp".into(),
+        "down" | "arrowdown" => "ArrowDown".into(),
+        "shift" | "shiftleft" => "ShiftLeft".into(),
+        "ctrl" | "control" | "controlleft" => "ControlLeft".into(),
+        "alt" | "altleft" => "AltLeft".into(),
+        "super" | "meta" | "cmd" | "superleft" => "SuperLeft".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        "pageup" => "PageUp".into(),
+        "pagedown" => "PageDown".into(),
+        _ => {
+            if let Some(n) = lower.strip_prefix('f')
+                && n.parse::<u8>().is_ok()
+            {
+                return format!("F{n}");
+            }
+            k
+        }
+    }
+}

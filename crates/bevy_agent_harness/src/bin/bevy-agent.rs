@@ -9,6 +9,8 @@ mod diagnostics;
 mod process;
 #[path = "workflow/scenario.rs"]
 mod scenario;
+#[path = "workflow/script.rs"]
+mod script;
 #[path = "workflow/session.rs"]
 mod session;
 
@@ -19,7 +21,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bevy_agent_harness::client::{BrpClient, DEFAULT_URL, EntityNode, short_name};
-use bevy_agent_harness::harness::record::Quality;
+use bevy_agent_harness::harness::{input::normalize_key, record::Quality};
 use bevy_agent_harness::{entity_index, format_entity, parse_entity};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
@@ -249,6 +251,9 @@ enum Cmd {
     /// Run a saved sequence of commands.
     #[command(subcommand)]
     Scenario(ScenarioCmd),
+    /// Run a frame-precise script in the connected game.
+    #[command(subcommand)]
+    Script(ScriptCmd),
     /// Call any BRP method with raw JSON params.
     Call {
         method: String,
@@ -278,6 +283,20 @@ enum Cmd {
 enum ScenarioCmd {
     /// Run a JSON array of command strings. Stops at the first error.
     Run { file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum ScriptCmd {
+    /// List game-specific commands registered for use with `do`.
+    Commands,
+    /// Run a script file or read stdin (-). Stop at the first failure.
+    Run {
+        #[arg(default_value = "-")]
+        file: PathBuf,
+        /// Supply a typed parameter, for example --var frames=120. Repeatable.
+        #[arg(long = "var", value_name = "NAME=JSON")]
+        vars: Vec<String>,
+    },
 }
 
 /// Operations shared by the interactive CLI and ordered scenarios.
@@ -695,6 +714,7 @@ fn main() {
                 | Cmd::Status
                 | Cmd::Batch { .. }
                 | Cmd::Scenario(_)
+                | Cmd::Script(_)
         );
     if let Err(e) = run(cli) {
         let text = diagnostics::error_text(&e);
@@ -1615,7 +1635,7 @@ fn run(cli: Cli) -> Result<()> {
         // status timeout ahead of a conditional wait.
         let bounded = matches!(
             cli.cmd,
-            Cmd::Action(_) | Cmd::Record(_) | Cmd::Diagnostics | Cmd::Status
+            Cmd::Action(_) | Cmd::Record(_) | Cmd::Diagnostics | Cmd::Status | Cmd::Script(_)
         );
         let started = std::time::Instant::now();
         if bounded {
@@ -2078,6 +2098,12 @@ fn dispatch(
         Cmd::Action(action) => action.execute(client, timeout)?.print(&out),
         Cmd::Batch { commands } => {
             scenario::run(client, &out, timeout, scenario::batch(commands)?)?
+        }
+        Cmd::Script(ScriptCmd::Commands) => {
+            out.value(client.call("harness.script.commands", None)?)
+        }
+        Cmd::Script(ScriptCmd::Run { file, vars }) => {
+            script::run(client, &out, timeout, &file, vars)?
         }
         Cmd::Scenario(ScenarioCmd::Run { file }) => {
             scenario::run(client, &out, timeout, scenario::read(&file)?)?
@@ -2724,45 +2750,6 @@ fn print_tree(nodes: &[EntityNode], no_components: bool, short: bool, all: bool)
         let is_root = n.parent.map(|p| !by_id.contains_key(&p)).unwrap_or(true);
         if is_root {
             rec(n.id, 0, &by_id, no_components, short, all);
-        }
-    }
-}
-
-/// Accept `space`, `Space`, `w`, `KeyW`, `left`, `ArrowLeft`, `1`, `Digit1`, `f5`.
-fn normalize_key(k: String) -> String {
-    let lower = k.to_ascii_lowercase();
-    if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphabetic()) {
-        return format!("Key{}", k.to_ascii_uppercase());
-    }
-    if k.len() == 1 && k.chars().all(|c| c.is_ascii_digit()) {
-        return format!("Digit{k}");
-    }
-    match lower.as_str() {
-        "space" => "Space".into(),
-        "enter" | "return" => "Enter".into(),
-        "esc" | "escape" => "Escape".into(),
-        "tab" => "Tab".into(),
-        "backspace" => "Backspace".into(),
-        "delete" | "del" => "Delete".into(),
-        "left" | "arrowleft" => "ArrowLeft".into(),
-        "right" | "arrowright" => "ArrowRight".into(),
-        "up" | "arrowup" => "ArrowUp".into(),
-        "down" | "arrowdown" => "ArrowDown".into(),
-        "shift" | "shiftleft" => "ShiftLeft".into(),
-        "ctrl" | "control" | "controlleft" => "ControlLeft".into(),
-        "alt" | "altleft" => "AltLeft".into(),
-        "super" | "meta" | "cmd" | "superleft" => "SuperLeft".into(),
-        "home" => "Home".into(),
-        "end" => "End".into(),
-        "pageup" => "PageUp".into(),
-        "pagedown" => "PageDown".into(),
-        _ => {
-            if let Some(n) = lower.strip_prefix('f')
-                && n.parse::<u8>().is_ok()
-            {
-                return format!("F{n}");
-            }
-            k
         }
     }
 }
